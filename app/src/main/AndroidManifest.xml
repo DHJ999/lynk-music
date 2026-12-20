@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 注意：AGP 9 不再允许 manifest 里写 package，命名空间只认 build.gradle 的 namespace。 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- 本地曲库需要读取音频索引；targetSdk 25 下安装即授权，车机上不会弹任何权限框 -->
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+    <!-- 在线下载需要写入 Download/music；targetSdk 25 下同样是安装即授权 -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- Android 14+ 要求声明具体的前台服务类型权限。targetSdk 25 不强制，
+         但车机若升级到高版本系统，缺这条会让 mediaPlayback 类型启动被拒。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <application
+        android:label="@string/app_name"
+        android:icon="@drawable/ic_launcher"
+        android:allowBackup="false"
+        android:hardwareAccelerated="true"
+        android:largeHeap="false"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+
+        <!-- targetSdk 25 默认不限制明文 HTTP，但高版本系统会拦。
+             显式放开，车机连局域网后端只用 http:// -->
+        <uses-library android:name="org.apache.http.legacy" android:required="false" />
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode|density"
+            android:screenOrientation="sensorLandscape"
+            android:windowSoftInputMode="adjustNothing|stateAlwaysHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 独立搜索页：用原生 EditText 承接输入法，解决自绘 View 无法输入的问题 -->
+        <activity
+            android:name=".SearchActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode|density"
+            android:screenOrientation="sensorLandscape"
+            android:windowSoftInputMode="adjustNothing|stateAlwaysHidden" />
+
+        <!-- 对外通过 MediaSession 暴露给方向盘按键与原厂媒体卡片 -->
+        <service
+            android:name=".PlayerService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+
+    </application>
+</manifest>
