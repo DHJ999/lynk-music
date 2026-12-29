@@ -87,7 +87,7 @@ public final class SearchResultsView extends View {
     private final TextPaint text = new TextPaint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
     private final Typeface tfRegular = Typeface.create("sans-serif", Typeface.NORMAL);
     private final Typeface tfBold = Typeface.create("sans-serif", Typeface.BOLD);
-    private final Typeface tfMono = Typeface.MONOSPACE;
+    private final Typeface tfMono = Typeface.create("sans-serif", Typeface.NORMAL);
     private final Listener listener;
     private final List<ResultRow> rows = new ArrayList<>();
     private final Map<String, ResultRow> rowByToken = new HashMap<>();

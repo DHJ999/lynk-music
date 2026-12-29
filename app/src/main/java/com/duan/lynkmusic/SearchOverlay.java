@@ -785,15 +785,21 @@ public final class SearchOverlay extends FrameLayout {
 
         private void drawPill(Canvas c, RectF r, int fill, int stroke, float radius,
                               float strokeW, int alpha) {
-            p.setStyle(Paint.Style.FILL);
-            p.setColor(fill);
-            p.setAlpha(alpha);
-            c.drawRoundRect(r.left, r.top, r.right, r.bottom, radius, radius, p);
-            p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(strokeW);
-            p.setColor(stroke);
-            p.setAlpha(alpha);
-            c.drawRoundRect(r.left, r.top, r.right, r.bottom, radius, radius, p);
+            int fa = ((fill >>> 24) * alpha) / 255;
+            if (fa > 0) {
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(fill);
+                p.setAlpha(fa);
+                c.drawRoundRect(r.left, r.top, r.right, r.bottom, radius, radius, p);
+            }
+            int sa = ((stroke >>> 24) * alpha) / 255;
+            if (strokeW > 0f && sa > 0) {
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(strokeW);
+                p.setColor(stroke);
+                p.setAlpha(sa);
+                c.drawRoundRect(r.left, r.top, r.right, r.bottom, radius, radius, p);
+            }
             p.setAlpha(255);
         }
 

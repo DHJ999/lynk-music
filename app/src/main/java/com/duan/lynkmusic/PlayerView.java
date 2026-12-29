@@ -88,10 +88,13 @@ public final class PlayerView extends View {
     private static final int HIT_MENU_DOWNLOAD = 52;
     private static final int HIT_MENU_DELETE = 53;
     private static final int HIT_MENU_REMOVE_RECENT = 54;
+    private static final int HIT_MENU_PLAY_NEXT = 55;
     private static final int HIT_DELETE_CANCEL = 60;
     private static final int HIT_DELETE_CONFIRM = 61;
 
     private static final String[] HERO_MODE_LABELS = {"封面 + 歌词", "封面模式", "歌词模式"};
+    /** 与 PlayerService.MODE_* 一一对应，显示在播放顺序按钮下方。 */
+    private static final String[] PLAY_MODE_LABELS = {"顺序播放", "列表循环", "单曲循环", "随机播放"};
 
     private static final class Hit {
         int layer;
@@ -129,8 +132,10 @@ public final class PlayerView extends View {
     private final LyricsFetcher lyricsFetcher = new LyricsFetcher();
     private final Typeface tfRegular = Typeface.create("sans-serif", Typeface.NORMAL);
     private final Typeface tfBold = Typeface.create("sans-serif", Typeface.BOLD);
-    private final Typeface tfMono = Typeface.MONOSPACE;
-    private final Typeface tfMonoBold = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD);
+    // 数字类文本（时长/计数）改用无衬线体：等宽字体在中英混排时字距松散，
+    // Roboto 自带等宽数字（tabular figures），时间跳动时也不会左右抖动。
+    private final Typeface tfMono = Typeface.create("sans-serif", Typeface.NORMAL);
+    private final Typeface tfMonoBold = Typeface.create("sans-serif", Typeface.BOLD);
 
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -185,6 +190,12 @@ public final class PlayerView extends View {
     private long vinylLastMs;
     private float coverDirtyL, coverDirtyT, coverDirtyR, coverDirtyB;
     private float seekL, seekT, seekR, seekB;
+    /** 进度条中线 / 当前歌名基线：右栏自下而上锚定（控制区 → 进度条 → 歌曲信息 → 封面）。 */
+    private float progressY, metaTitleY;
+    /** 封面主色调：用于右栏环境光，随歌曲封面变化。 */
+    private int tintColor = ACCENT;
+    private boolean tintFromCover;
+    private Bitmap tintSource;
     private float queueLeft, queuePanelW, queueRowH, queueListTop, queueListBottom;
     private Shader bgShader;
     private Shader ambientShader;
@@ -337,32 +348,26 @@ public final class PlayerView extends View {
         float capGroupL = capCenter - capGroupW / 2f;
         capsuleIconX = capGroupL + capIconR;
         capsuleTextX = capGroupL + capIconR * 2f + 10f * s;
-        heroTop = 92f * s;
-        heroH = Math.min(820f * s, h * 0.54f);
-        computeHeroRects();
-        float progressY = h - 270f * s;
+        // 右栏自下而上排布：控制区固定在底部，进度条、歌曲信息紧贴其上，
+        // 封面/歌词区吃掉剩余全部高度，避免信息区与进度条之间出现大块空白。
+        heroTop = 100f * s;
+        progressY = h - 262f * s;
+        metaTitleY = progressY - 136f * s;
+        heroH = Math.max(220f * s, metaTitleY - 96f * s - heroTop);
         seekL = rightX + rightPad;
         seekR = w - rightPad;
-        seekT = progressY - 46f * s;
+        seekT = progressY - 40f * s;
         seekB = progressY + 44f * s; // 不再侵入下方放大后的控制按钮热区
+        computeHeroRects();
         queuePanelW = Math.min(rightW * 0.46f, 720f * s);
         queueLeft = w - queuePanelW;
         queueRowH = 76f * s;
         queueListTop = 12f * s + 118f * s;
         queueListBottom = h - 24f * s;
-        bgShader = new LinearGradient(rightX, 0, w, h, BG_TOP, BG, Shader.TileMode.CLAMP);
-        gradPaint.setShader(bgShader);
-        float glowCx = rightX + rightW * 0.48f;
-        float glowCy = heroTop + heroH * 0.48f;
-        float glowR = Math.max(200f * s, rightW * 0.58f);
-        ambientShader = new RadialGradient(glowCx, glowCy, glowR,
-                new int[]{alpha(ACCENT, 0x26), alpha(0xFF123047, 0x18), TRANSPARENT},
-                new float[]{0f, 0.52f, 1f}, Shader.TileMode.CLAMP);
-        ambientPaint.setShader(ambientShader);
         progressShader = new LinearGradient(seekL + 6f * s, progressY, seekR - 6f * s, progressY,
                 ACCENT, ACCENT_HI, Shader.TileMode.CLAMP);
         progressFillPaint.setShader(progressShader);
-        float cy = h - 112f * s;
+        float cy = h - 122f * s;
         float centerX = rightX + rightW / 2f;
         float mainR = 88f * s;
         playBtnShader = new LinearGradient(centerX - mainR, cy - mainR, centerX + mainR, cy + mainR,
@@ -375,23 +380,31 @@ public final class PlayerView extends View {
         if (w <= 0 || h <= 0) return;
         float contentL = rightX + rightPad;
         float contentR = w - rightPad;
-        float size = heroH;
+        float contentW = contentR - contentL;
         if (heroMode == 0) {
+            // 封面 + 歌词：封面占约一半宽度，黑胶只露出一小截，歌词区从黑胶外沿之后开始，
+            // 不再与黑胶纹路叠在一起。
+            float size = Math.min(heroH, contentW * 0.48f);
             coverL = contentL;
-            coverT = heroTop;
+            coverT = heroTop + (heroH - size) / 2f;
             coverR = coverL + size;
             coverB = coverT + size;
-            lyricL = coverR + 36f * s;
+            vinylR = size * 0.42f;
+            vinylCx = coverR - size * 0.20f;
+            lyricL = vinylCx + vinylR + 36f * s;
             lyricT = heroTop;
             lyricR = contentR;
             lyricB = heroTop + heroH;
         } else if (heroMode == 1) {
             // 封面模式：封面略向左让位，右侧露出大块黑胶碟片（含外沿高光与旋转标记）。
+            float size = Math.min(heroH, contentW / 1.46f);
             float groupW = size * 1.44f;
-            coverL = contentL + Math.max(0f, (contentR - contentL - groupW) / 2f);
-            coverT = heroTop;
+            coverL = contentL + Math.max(0f, (contentW - groupW) / 2f);
+            coverT = heroTop + (heroH - size) / 2f;
             coverR = coverL + size;
             coverB = coverT + size;
+            vinylR = size * 0.48f;
+            vinylCx = coverR - size * 0.04f;
             lyricL = lyricR = lyricT = lyricB = 0;
         } else {
             coverL = coverR = coverT = coverB = 0;
@@ -401,13 +414,7 @@ public final class PlayerView extends View {
             lyricB = heroTop + heroH;
         }
         if (coverR > coverL) {
-            if (heroMode == 1) {
-                vinylR = size * 0.48f;
-                vinylCx = coverR - size * 0.04f;
-            } else {
-                vinylR = size * 0.44f;
-                vinylCx = coverR - size * 0.12f;
-            }
+            float size = coverR - coverL;
             vinylCy = coverT + size / 2f;
             vinylArcRect.set(vinylCx - vinylR * 0.88f, vinylCy - vinylR * 0.88f,
                     vinylCx + vinylR * 0.88f, vinylCy + vinylR * 0.88f);
@@ -429,6 +436,79 @@ public final class PlayerView extends View {
         } else {
             coverDirtyL = coverDirtyT = coverDirtyR = coverDirtyB = 0;
         }
+        rebuildAmbient();
+    }
+
+    /** 右栏背景渐变 + 环境光：光源跟随封面位置，颜色取自封面主色调（无封面时用品牌青绿）。 */
+    private void rebuildAmbient() {
+        int w = getWidth(), h = getHeight();
+        if (w <= 0 || h <= 0) return;
+        int glow = tintColor;
+        bgShader = new LinearGradient(rightX, 0, w, h, blend(BG_TOP, glow, tintFromCover ? 0.10f : 0.04f),
+                BG, Shader.TileMode.CLAMP);
+        gradPaint.setShader(bgShader);
+        float glowCx, glowCy;
+        if (coverR > coverL) {
+            glowCx = (coverL + coverR) / 2f;
+            glowCy = (coverT + coverB) / 2f;
+        } else {
+            glowCx = rightX + rightW * 0.5f;
+            glowCy = heroTop + heroH * 0.5f;
+        }
+        float glowR = Math.max(240f * s, rightW * 0.64f);
+        ambientShader = new RadialGradient(glowCx, glowCy, glowR,
+                new int[]{alpha(glow, tintFromCover ? 0x3C : 0x26), alpha(glow, tintFromCover ? 0x14 : 0x0E),
+                        TRANSPARENT},
+                new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP);
+        ambientPaint.setShader(ambientShader);
+    }
+
+    /** 当前封面位图变化时重新取色（每首歌只算一次，不在逐帧路径上分配）。 */
+    private void syncTint(Track track) {
+        Bitmap bmp = track == null ? null : covers.cachedHero(track.id);
+        if (bmp != null && bmp.isRecycled()) bmp = null;
+        if (bmp == tintSource) return;
+        tintSource = bmp;
+        tintFromCover = bmp != null;
+        tintColor = bmp == null ? ACCENT : dominantColor(bmp);
+        rebuildAmbient();
+    }
+
+    /** 按饱和度加权求封面平均色，再把明度/饱和度拉到适合暗色背景发光的区间。 */
+    private static int dominantColor(Bitmap bmp) {
+        try {
+            Bitmap small = Bitmap.createScaledBitmap(bmp, 16, 16, true);
+            float[] hsv = new float[3];
+            double r = 0, g = 0, b = 0, sum = 0;
+            for (int y = 0; y < 16; y++) {
+                for (int x = 0; x < 16; x++) {
+                    int px = small.getPixel(x, y);
+                    Color.colorToHSV(px, hsv);
+                    double wgt = 0.04 + hsv[1] * hsv[2] * hsv[2];
+                    r += Color.red(px) * wgt;
+                    g += Color.green(px) * wgt;
+                    b += Color.blue(px) * wgt;
+                    sum += wgt;
+                }
+            }
+            if (small != bmp) small.recycle();
+            if (sum <= 0) return ACCENT;
+            int avg = Color.rgb((int) (r / sum), (int) (g / sum), (int) (b / sum));
+            Color.colorToHSV(avg, hsv);
+            hsv[1] = clamp(hsv[1] * 1.25f, 0.30f, 0.80f);
+            hsv[2] = clamp(hsv[2] * 1.25f, 0.62f, 0.92f);
+            return Color.HSVToColor(hsv);
+        } catch (Throwable e) {
+            return ACCENT;
+        }
+    }
+
+    private static int blend(int a, int b, float t) {
+        float u = 1f - t;
+        return Color.rgb(
+                Math.round(Color.red(a) * u + Color.red(b) * t),
+                Math.round(Color.green(a) * u + Color.green(b) * t),
+                Math.round(Color.blue(a) * u + Color.blue(b) * t));
     }
 
     // ------------------------------------------------------------------
@@ -585,10 +665,14 @@ public final class PlayerView extends View {
 
     private static Track trackForRow(Row row) {
         if (row == null) return null;
-        if (row.local != null) return row.local;
-        if (row.online != null && row.online.hasDirectUrl()) {
-            return new Track(-System.nanoTime(), 0L, row.online.songName, row.online.singers,
-                    row.online.album, 0L, 0L, "", row.online.directUrl);
+        return trackFor(row.local, row.online);
+    }
+
+    private static Track trackFor(Track local, OnlineTrack online) {
+        if (local != null) return local;
+        if (online != null && online.hasDirectUrl()) {
+            return new Track(-System.nanoTime(), 0L, online.songName, online.singers,
+                    online.album, 0L, 0L, "", online.directUrl);
         }
         return null;
     }
@@ -1181,24 +1265,40 @@ public final class PlayerView extends View {
                     barW / 2f, ACCENT);
         }
 
-        // 封面缩略图
+        // 封面缩略图（正在播放时叠加暗色遮罩与四条均衡器指示）
         float coverSize = 76f * s;
         float cx = l + 18f * s;
         float cy = top + (rowH - coverSize) / 2f;
         drawRowCover(c, row, cx, cy, coverSize);
+        if (playing) {
+            float rad = 12f * s;
+            roundRect(c, cx, cy, cx + coverSize, cy + coverSize, rad, alpha(BG, 0x88));
+            if (isPlayingNow()) {
+                double ph = SystemClock.uptimeMillis() * 0.0065;
+                float h0 = 0.40f + 0.50f * (float) Math.abs(Math.sin(ph));
+                float h1 = 0.40f + 0.55f * (float) Math.abs(Math.sin(ph + 1.1));
+                float h2 = 0.35f + 0.55f * (float) Math.abs(Math.sin(ph + 2.3));
+                float h3 = 0.35f + 0.45f * (float) Math.abs(Math.sin(ph + 3.4));
+                UiIcons.equalizer(c, paint, cx + coverSize / 2f, cy + coverSize / 2f,
+                        coverSize * 0.46f, ACCENT_HI, h0, h1, h2, h3);
+            } else {
+                UiIcons.equalizer(c, paint, cx + coverSize / 2f, cy + coverSize / 2f,
+                        coverSize * 0.46f, ACCENT_HI, 0.28f, 0.45f, 0.32f, 0.22f);
+            }
+        }
 
-        // 整行点击热区先登记，子按钮（加入歌单 / 喜欢）后登记以便后命中
+        // 整行点击热区先登记，子按钮（更多 / 喜欢）后登记以便后命中
         addHit(0, HIT_ROW, index, null, l, top, r, rowBottom);
 
-        // 右侧操作：无底纯线条图标，扩大触控区
+        // 右侧仅保留两个高频/入口按钮：更多（三点）+ 喜欢（心形），释放歌名宽度
         float addSize = 72f * s;
         float addR = r - 8f * s;
         float addL = addR - addSize;
         float addT = top + (rowH - addSize) / 2f;
-        iconPlus(c, addL + addSize / 2f, addT + addSize / 2f, 18f * s, MUTED);
+        UiIcons.more(c, paint, addL + addSize / 2f, addT + addSize / 2f, 20f * s, MUTED);
         addHit(0, HIT_ROW_ADD, index, null, addL, addT, addR, addT + addSize);
 
-        float actionGap = 12f * s;
+        float actionGap = 10f * s;
         float likeSize = 76f * s;
         float likeR = addL - actionGap;
         float likeL = likeR - likeSize;
@@ -1207,17 +1307,8 @@ public final class PlayerView extends View {
                 row.liked ? LIKE : MUTED, row.liked);
         addHit(0, HIT_ROW_LIKE, index, null, likeL, likeT, likeR, likeT + likeSize);
 
-        // 「下一首播放」图标按钮：三角 + 弯箭头，位于喜欢左侧
-        float nextW = 72f * s;
-        float nextH = 72f * s;
-        float nextR = likeL - actionGap;
-        float nextL = nextR - nextW;
-        float nextT = top + (rowH - nextH) / 2f;
-        iconPlayNext(c, (nextL + nextR) / 2f, nextT + nextH / 2f, 15f * s, MUTED);
-        addHit(0, HIT_ROW_PLAY_NEXT, index, null, nextL, nextT, nextR, nextT + nextH);
-
         // 文本区域（标题 / 歌手·专辑 小一号灰字）
-        float textRight = nextL - 20f * s;
+        float textRight = likeL - 18f * s;
         float tx = cx + coverSize + 20f * s;
         float durW = textWidth(row.durationText, 21f * s, tfMono);
         float fmtW = textWidth(row.badgeText, 19f * s, tfMono);
@@ -1300,6 +1391,9 @@ public final class PlayerView extends View {
     }
 
     private void drawRightPanel(Canvas c, int w, int h) {
+        PlayerService service = actions.player();
+        Track currentTrack = service == null ? null : service.current();
+        syncTint(currentTrack);
         drawRightBackground(c, w, h);
         float contentL = rightX + rightPad;
         float contentR = w - rightPad;
@@ -1343,8 +1437,8 @@ public final class PlayerView extends View {
         drawHeroCover(c);
         if (lyricR > lyricL) drawLyricsCard(c);
 
-        // 歌名 / 歌手 / 徽标
-        float metaTop = heroTop + heroH + 52f * s;
+        // 歌名 / 歌手 / 徽标（自下而上锚定，紧贴进度条上方）
+        float metaTop = metaTitleY;
         float actionSize = 72f * s;
         float likeL = contentR - actionSize;
         float likeT = metaTop - 42f * s;
@@ -1356,8 +1450,6 @@ public final class PlayerView extends View {
                 currentLiked ? LIKE : MUTED, currentLiked);
         addHit(0, HIT_LIKE_CURRENT, 0, null, likeL, likeT, likeL + actionSize, likeT + actionSize);
 
-        PlayerService service = actions.player();
-        Track currentTrack = service == null ? null : service.current();
         boolean currentOnline = currentTrack != null && currentTrack.isOnline();
         float titleRight = likeL - 18f * s;
         if (currentOnline) {
@@ -1391,7 +1483,6 @@ public final class PlayerView extends View {
         int duration = service == null ? 0 : service.duration();
         int position = service == null ? 0 : service.position();
         if (seeking) position = seekPreview;
-        float progressY = h - 270f * s;
         float barL = seekL + 6f * s;
         float barR = seekR - 6f * s;
         float trackH = Math.max(4f, 6f * s);
@@ -1427,7 +1518,7 @@ public final class PlayerView extends View {
         }
 
         // 控制按钮行：座舱级对称触控布局
-        float cy = h - 112f * s;
+        float cy = h - 122f * s;
         float centerX = rightX + rightW / 2f;
         float sideY = cy;
 
@@ -1437,24 +1528,25 @@ public final class PlayerView extends View {
         paint.setColor(alpha(TEXT, 0x06));
         c.drawCircle(queueX, sideY, 48f * s, paint);
         iconQueue(c, queueX, sideY, 27f * s, MUTED);
-        addHit(0, HIT_QUEUE, 0, null, queueX - 72f * s, sideY - 72f * s, queueX + 72f * s, sideY + 72f * s);
+        textCentered(c, "队列", queueX, sideY + 72f * s, 19f * s, DIM, tfRegular);
+        addHit(0, HIT_QUEUE, 0, null, queueX - 72f * s, sideY - 72f * s, queueX + 72f * s, sideY + 84f * s);
 
-        // 上一首
+        // 上一首（圆角实心）
         float prevX = centerX - 174f * s;
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(alpha(TEXT, 0x09));
         c.drawCircle(prevX, sideY, 56f * s, paint);
         roundBtnStroke(c, prevX, sideY, 56f * s, Math.max(1f, 1f * s), alpha(TEXT, 0x14));
-        iconSkip(c, prevX, sideY, 28f * s, TEXT, false);
+        UiIcons.skipFilled(c, paint, iconPath, prevX, sideY, 27f * s, TEXT, false);
         addHit(0, HIT_PREV, 0, null, prevX - 72f * s, sideY - 72f * s, prevX + 72f * s, sideY + 72f * s);
 
-        // 下一首
+        // 下一首（圆角实心）
         float nextX = centerX + 174f * s;
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(alpha(TEXT, 0x09));
         c.drawCircle(nextX, sideY, 56f * s, paint);
         roundBtnStroke(c, nextX, sideY, 56f * s, Math.max(1f, 1f * s), alpha(TEXT, 0x14));
-        iconSkip(c, nextX, sideY, 28f * s, TEXT, true);
+        UiIcons.skipFilled(c, paint, iconPath, nextX, sideY, 27f * s, TEXT, true);
         addHit(0, HIT_NEXT, 0, null, nextX - 72f * s, sideY - 72f * s, nextX + 72f * s, sideY + 72f * s);
 
         // 主播放键：通透青绿渐变实心圆 + 柔光外环 + 高光边缘
@@ -1473,14 +1565,17 @@ public final class PlayerView extends View {
         else iconPlay(c, centerX, sideY, 33f * s, ACCENT_DK);
         addHit(0, HIT_PLAY, 0, null, centerX - 96f * s, sideY - 96f * s, centerX + 96f * s, sideY + 96f * s);
 
-        // 播放顺序（下一首右侧）：随机/单曲循环高亮提示
+        // 播放顺序（下一首右侧）：随机/循环高亮提示 + 模式标签
         float modeX = centerX + 348f * s;
         int playMode = service == null ? 0 : service.playMode();
+        if (playMode < 0 || playMode >= PLAY_MODE_LABELS.length) playMode = 0;
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(alpha(TEXT, 0x06));
         c.drawCircle(modeX, sideY, 48f * s, paint);
         iconMode(c, modeX, sideY, 27f * s, playMode != 0 ? ACCENT : MUTED, playMode);
-        addHit(0, HIT_MODE, 0, null, modeX - 72f * s, sideY - 72f * s, modeX + 72f * s, sideY + 72f * s);
+        textCentered(c, PLAY_MODE_LABELS[playMode], modeX, sideY + 72f * s, 19f * s,
+                playMode != 0 ? ACCENT : DIM, tfRegular);
+        addHit(0, HIT_MODE, 0, null, modeX - 72f * s, sideY - 72f * s, modeX + 72f * s, sideY + 84f * s);
         if (dispersing) c.restore();
     }
 
@@ -1613,8 +1708,11 @@ public final class PlayerView extends View {
     }
 
     private void drawLyricsCard(Canvas c) {
-        // 歌词直接排在右栏背景上：圆点标题 + 当前行大字青绿指示 + 柔和渐变层级
+        // 歌词直接排在右栏背景上：分栏模式左对齐（避开黑胶），纯歌词模式居中放大
+        boolean lyricsOnly = heroMode == 2;
         float cx = (lyricL + lyricR) / 2f;
+        float textX = lyricL + 22f * s;
+        float maxW = lyricR - textX - 8f * s;
         String head = lyricSourceText.length() > 0 ? lyricSourceText : "歌词";
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(ACCENT);
@@ -1623,34 +1721,52 @@ public final class PlayerView extends View {
 
         List<LyricsFetcher.Line> lines = lyricLines;
         if (lines == null || lines.isEmpty()) {
-            textCentered(c, lyricStatusText, cx, lyricT + (lyricB - lyricT) / 2f + 10f * s,
-                    28f * s, MUTED, tfRegular);
+            if (lyricsOnly) {
+                textCentered(c, lyricStatusText, cx, lyricT + (lyricB - lyricT) / 2f + 10f * s,
+                        32f * s, MUTED, tfRegular);
+            } else {
+                textClipped(c, lyricStatusText, textX, lyricT + (lyricB - lyricT) / 2f + 10f * s,
+                        maxW, 28f * s, MUTED, tfRegular);
+            }
             return;
         }
         int idx = lyricIndex < 0 ? 0 : Math.min(lyricIndex, lines.size() - 1);
-        float centerY = lyricT + (lyricB - lyricT) / 2f + 10f * s;
-        float currentSize = 40f * s;
-        float nearSize = 27f * s;
-        float farSize = 24f * s;
-        float gap = 68f * s;
+        float centerY = lyricT + (lyricB - lyricT) / 2f + 12f * s;
+        float currentSize = (lyricsOnly ? 48f : 38f) * s;
+        float nearSize = (lyricsOnly ? 31f : 26f) * s;
+        float farSize = (lyricsOnly ? 26f : 22f) * s;
+        float gap = (lyricsOnly ? 82f : 68f) * s;
         c.save();
-        c.clipRect(lyricL + 8f * s, lyricT + 68f * s, lyricR - 8f * s, lyricB - 10f * s);
+        c.clipRect(lyricL + 2f * s, lyricT + 68f * s, lyricR - 8f * s, lyricB - 10f * s);
         for (int off = -2; off <= 2; off++) {
             int i = idx + off;
             if (i < 0 || i >= lines.size()) continue;
             String lineText = lines.get(i).text;
             float baseline = centerY + off * gap;
-            if (off == 0) {
-                float tw = textWidth(lineText, currentSize, tfBold);
-                float barX = Math.max(lyricL + 8f * s, cx - tw / 2f - 18f * s);
-                float barW = Math.max(4f, 4f * s);
-                roundRect(c, barX, baseline - currentSize * 0.78f,
-                        barX + barW, baseline + currentSize * 0.16f, barW / 2f, ACCENT);
-                textCentered(c, lineText, cx, baseline, currentSize, TEXT, tfBold);
-            } else if (off == -1 || off == 1) {
-                textCentered(c, lineText, cx, baseline - 4f * s, nearSize, alpha(TEXT, 0x99), tfRegular);
+            if (lyricsOnly) {
+                if (off == 0) {
+                    float tw = textWidth(lineText, currentSize, tfBold);
+                    float barX = Math.max(lyricL + 8f * s, cx - tw / 2f - 20f * s);
+                    float barW = Math.max(4f, 4f * s);
+                    roundRect(c, barX, baseline - currentSize * 0.78f,
+                            barX + barW, baseline + currentSize * 0.16f, barW / 2f, ACCENT);
+                    textCentered(c, lineText, cx, baseline, currentSize, TEXT, tfBold);
+                } else if (off == -1 || off == 1) {
+                    textCentered(c, lineText, cx, baseline - 4f * s, nearSize, alpha(TEXT, 0x99), tfRegular);
+                } else {
+                    textCentered(c, lineText, cx, baseline - 8f * s, farSize, alpha(TEXT, 0x42), tfRegular);
+                }
             } else {
-                textCentered(c, lineText, cx, baseline - 8f * s, farSize, alpha(TEXT, 0x42), tfRegular);
+                if (off == 0) {
+                    float barW = Math.max(4f, 4f * s);
+                    roundRect(c, lyricL + 8f * s, baseline - currentSize * 0.78f,
+                            lyricL + 8f * s + barW, baseline + currentSize * 0.16f, barW / 2f, ACCENT);
+                    textClipped(c, lineText, textX, baseline, maxW, currentSize, TEXT, tfBold);
+                } else if (off == -1 || off == 1) {
+                    textClipped(c, lineText, textX, baseline - 4f * s, maxW, nearSize, alpha(TEXT, 0x99), tfRegular);
+                } else {
+                    textClipped(c, lineText, textX, baseline - 8f * s, maxW, farSize, alpha(TEXT, 0x42), tfRegular);
+                }
             }
         }
         c.restore();
@@ -1806,7 +1922,7 @@ public final class PlayerView extends View {
         float rowH2 = 88f * s;
         boolean local = sheetTargetLocal != null;
         boolean fromRecent = viewMode == 3;
-        int count = fromRecent ? 4 : 3;
+        int count = fromRecent ? 5 : 4;
         float sheetH = 172f * s + count * 98f * s + 50f * s;
         float l = (w - sheetW) / 2f, t = (h - sheetH) / 2f, r = l + sheetW, b = t + sheetH;
         roundRect(c, l, t, r, b, R_SHEET * s, PANEL);
@@ -1817,6 +1933,12 @@ public final class PlayerView extends View {
 
         float rowL = l + 24f * s, rowR = r - 24f * s;
         float y = t + 158f * s;
+        text(c, "下一首播放", rowL + 12f * s, y + rowH2 / 2f + 9f * s, 28f * s, ACCENT_HI, tfBold);
+        iconPlayNext(c, rowR - 30f * s, y + rowH2 / 2f, 15f * s, ACCENT);
+        addHit(1, HIT_MENU_PLAY_NEXT, 0, null, rowL, y, rowR, y + rowH2);
+        sheetDivider(c, rowL, rowR, y + rowH2);
+        y += rowH2 + 2f * s;
+
         text(c, "加入歌单", rowL + 12f * s, y + rowH2 / 2f + 9f * s, 28f * s, TEXT, tfRegular);
         iconPlus(c, rowR - 30f * s, y + rowH2 / 2f, 15f * s, MUTED);
         addHit(1, HIT_MENU_ADD, 0, null, rowL, y, rowR, y + rowH2);
@@ -2197,6 +2319,16 @@ public final class PlayerView extends View {
                     invalidate();
                 }
                 return;
+            case HIT_MENU_PLAY_NEXT: {
+                Track t = trackFor(sheetTargetLocal, sheetTargetOnline);
+                sheet = 0;
+                sheetTargetLocal = null;
+                sheetTargetOnline = null;
+                sheetTargetKey = "";
+                if (t != null) actions.playNext(t);
+                invalidate();
+                return;
+            }
             case HIT_MENU_ADD:
                 sheet = 1;
                 invalidate();

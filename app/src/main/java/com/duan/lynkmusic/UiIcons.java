@@ -150,10 +150,76 @@ final class UiIcons {
         iconPath.lineTo(cx + size * 0.86f, cy);
         iconPath.lineTo(cx - size * 0.52f, cy + size * 0.86f);
         iconPath.close();
-        paint.setStyle(Paint.Style.FILL);
+        // 填充 + 同色圆角描边：三角形顶点更圆润，不再显得尖锐
+        paint.setStyle(Paint.Style.FILL_AND_STROKE);
+        paint.setStrokeJoin(Paint.Join.ROUND);
+        paint.setStrokeWidth(size * 0.16f);
         paint.setColor(color);
         c.drawPath(iconPath, paint);
+        paint.setStyle(Paint.Style.FILL);
+        paint.setStrokeJoin(Paint.Join.MITER);
+        paint.setStrokeWidth(0f);
     }
+
+    /** 实心上一首/下一首：圆角实心三角 + 圆角竖条，远距离识别度高于线框。 */
+    static void skipFilled(Canvas c, Paint paint, Path iconPath,
+                           float cx, float cy, float size, int color, boolean forward) {
+        float dir = forward ? 1f : -1f;
+        float round = size * 0.14f;
+        iconPath.reset();
+        float apex = cx + dir * size * 0.62f;
+        float base = cx - dir * size * 0.78f;
+        iconPath.moveTo(apex, cy);
+        iconPath.lineTo(base, cy - size * 0.74f);
+        iconPath.lineTo(base, cy + size * 0.74f);
+        iconPath.close();
+        paint.setStyle(Paint.Style.FILL_AND_STROKE);
+        paint.setStrokeJoin(Paint.Join.ROUND);
+        paint.setStrokeWidth(round);
+        paint.setColor(color);
+        c.drawPath(iconPath, paint);
+        paint.setStyle(Paint.Style.FILL);
+        paint.setStrokeJoin(Paint.Join.MITER);
+        paint.setStrokeWidth(0f);
+        float barW = size * 0.22f;
+        float barX = cx + dir * size * 0.80f;
+        float l = forward ? barX : barX - barW;
+        c.drawRoundRect(l, cy - size * 0.80f, l + barW, cy + size * 0.80f,
+                barW / 2f, barW / 2f, paint);
+    }
+
+    /** 更多操作：水平三点。 */
+    static void more(Canvas c, Paint paint, float cx, float cy, float size, int color) {
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(color);
+        float r = size * 0.17f;
+        float gap = size * 0.62f;
+        c.drawCircle(cx - gap, cy, r, paint);
+        c.drawCircle(cx, cy, r, paint);
+        c.drawCircle(cx + gap, cy, r, paint);
+    }
+
+    /** 正在播放的均衡器条（4 根圆角竖条，heights 为 0..1 相对高度）。 */
+    static void equalizer(Canvas c, Paint paint, float cx, float cy, float box, int color,
+                          float h0, float h1, float h2, float h3) {
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(color);
+        float barW = box * 0.15f;
+        float gap = box * 0.11f;
+        float total = barW * 4f + gap * 3f;
+        float x = cx - total / 2f;
+        float bottom = cy + box * 0.40f;
+        float maxH = box * 0.80f;
+        float[] hs = EQ_TMP;
+        hs[0] = h0; hs[1] = h1; hs[2] = h2; hs[3] = h3;
+        for (int i = 0; i < 4; i++) {
+            float bh = Math.max(barW, maxH * hs[i]);
+            c.drawRoundRect(x, bottom - bh, x + barW, bottom, barW / 2f, barW / 2f, paint);
+            x += barW + gap;
+        }
+    }
+
+    private static final float[] EQ_TMP = new float[4];
 
     static void pause(Canvas c, Paint paint, float cx, float cy, float size, int color) {
         paint.setStyle(Paint.Style.FILL);

@@ -81,7 +81,7 @@ public final class SettingsView extends View {
     private final TextPaint text = new TextPaint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
     private final Typeface tfRegular = Typeface.create("sans-serif", Typeface.NORMAL);
     private final Typeface tfBold = Typeface.create("sans-serif", Typeface.BOLD);
-    private final Typeface tfMono = Typeface.MONOSPACE;
+    private final Typeface tfMono = Typeface.create("sans-serif", Typeface.NORMAL);
     private final Host host;
     private Hit[] hitPool = new Hit[160];
     private int hitCount;
@@ -126,7 +126,7 @@ public final class SettingsView extends View {
         this.host = host;
         for (int i = 0; i < hitPool.length; i++) hitPool[i] = new Hit();
         this.touchSlop = Math.max(ViewConfiguration.get(context).getScaledTouchSlop(), 16);
-        String ver = "0.3.0";
+        String ver = "1.0.0";
         try {
             String pn = context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName;
             if (pn != null && pn.length() > 0) ver = pn;
@@ -252,7 +252,7 @@ public final class SettingsView extends View {
     private float drawContent(Canvas c, float navW, float w, float h) {
         float pad = 52f * s;
         float x = navW + pad;
-        float right = w - pad;
+        float right = Math.min(w - pad, x + 1480f * s);
         float y = 60f * s - contentScroll;
         Settings st = host.settings();
 
@@ -412,9 +412,11 @@ public final class SettingsView extends View {
         float rowH = 112f * s;
         text(c, title, x + 4f * s, y + 48f * s, 29f * s, danger ? DANGER : TEXT, tfBold);
         c.save();
-        c.clipRect(x + 4f * s, y + 62f * s, right - 4f * s, y + 104f * s);
+        c.clipRect(x + 4f * s, y + 62f * s, right - 44f * s, y + 104f * s);
         text(c, desc, x + 4f * s, y + 88f * s, 22f * s, MUTED, tfRegular);
         c.restore();
+        textRight(c, "›", right - 8f * s, y + rowH / 2f + 10f * s, 32f * s,
+                danger ? alpha(DANGER, 0x99) : DIM, tfRegular);
         addHit(HIT_ACTION, "", action, x, y, right, y + rowH);
         divider(c, x, right, y + rowH - 1f * s);
         return y + rowH;

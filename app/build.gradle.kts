@@ -19,8 +19,8 @@ android {
         // 不要"顺手优化"回去。
         minSdk = 23
         targetSdk = 25
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = 4
+        versionName = "1.0.0"
     }
 
     buildTypes {
