@@ -13,8 +13,17 @@
          但车机若升级到高版本系统，缺这条会让 mediaPlayback 类型启动被拒。 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- OneOS 应用商城 Provider 的普通权限：用于把本应用登记进商城 appInfo 表，
+         使桌面「我的应用」的第三方应用分区能显示本应用（同 EasyDash 的做法）。 -->
+    <uses-permission android:name="com.geely.appstore.APPSTORE_PROVIDER" />
+
+    <!-- Android 11+ 包可见性：显式绑定 OneOS InputService 读取方向盘媒体键。 -->
+    <queries>
+        <package android:name="com.geely.inputservice" />
+    </queries>
 
     <application
+        android:name=".MusicApp"
         android:label="@string/app_name"
         android:icon="@drawable/ic_launcher"
         android:allowBackup="false"
@@ -39,19 +48,24 @@
             </intent-filter>
         </activity>
 
-        <!-- 独立搜索页：用原生 EditText 承接输入法，解决自绘 View 无法输入的问题 -->
+        <!-- 赞赏支持页（微信 / 支付宝收款码） -->
         <activity
-            android:name=".SearchActivity"
+            android:name=".SupportActivity"
             android:exported="false"
             android:configChanges="orientation|screenSize|keyboardHidden|uiMode|density"
-            android:screenOrientation="sensorLandscape"
-            android:windowSoftInputMode="adjustNothing|stateAlwaysHidden" />
+            android:screenOrientation="sensorLandscape" />
 
         <!-- 对外通过 MediaSession 暴露给方向盘按键与原厂媒体卡片 -->
         <service
             android:name=".PlayerService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
+
+        <!-- 仅用于切换 enabled 状态触发 PACKAGE_CHANGED，让 OneOS 桌面重新拉取商城表。 -->
+        <receiver
+            android:name=".LauncherSyncDummy"
+            android:enabled="false"
+            android:exported="false" />
 
     </application>
 </manifest>

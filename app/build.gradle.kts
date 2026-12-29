@@ -7,6 +7,9 @@ android {
     compileSdk = 36
 
     defaultConfig {
+        // 使用项目自己的包名，避免被车机媒体中心按酷狗音源映射；
+        // 「我的应用」的第三方应用分区通过启动时向 OneOS 应用商城 Provider
+        // 登记自身来显示（见 MusicApp.java，与 EasyDash 同一路径）。
         applicationId = "com.duan.lynkmusic"
         // minSdk 23 / targetSdk 25 是刻意选择，与 Lynk-Manager 同一套理由：
         //   1) targetSdk < 26 ⇒ READ_EXTERNAL_STORAGE 安装时即授予，车机上不弹权限框；
@@ -16,8 +19,8 @@ android {
         // 不要"顺手优化"回去。
         minSdk = 23
         targetSdk = 25
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 3
+        versionName = "0.3.0"
     }
 
     buildTypes {

@@ -30,9 +30,17 @@ public final class Settings {
                 .putInt("play_mode", playMode).apply();
     }
 
-    // ---------------- 免责声明 ----------------
-    public boolean agreed() { return prefs.getBoolean("agreed", false); }
-    public void saveAgreed(boolean value) { prefs.edit().putBoolean("agreed", value).apply(); }
+    // ---------------- 免责声明 / 协议版本 ----------------
+    public boolean agreed() { return consentVersion() >= Policies.CONSENT_VERSION; }
+    public void saveAgreed(boolean value) {
+        if (value) saveConsentVersion(Policies.CONSENT_VERSION);
+        else prefs.edit().remove("consent_version").putBoolean("agreed", false).apply();
+    }
+    /** 已同意的协议版本；0 表示未同意或旧版协议。 */
+    public int consentVersion() { return prefs.getInt("consent_version", 0); }
+    public void saveConsentVersion(int version) {
+        prefs.edit().putInt("consent_version", version).putBoolean("agreed", version > 0).apply();
+    }
 
     // ---------------- 搜索 ----------------
     /** 每个音源取多少条结果。条数越多越慢。 */
@@ -43,13 +51,29 @@ public final class Settings {
     public boolean losslessFirst() { return prefs.getBoolean("lossless", true); }
     public void setLosslessFirst(boolean v) { prefs.edit().putBoolean("lossless", v).apply(); }
 
+    /** 在线音乐总开关（可选模块：关闭后不显示在线搜索入口）。 */
+    public boolean onlineEnabled() { return prefs.getBoolean("online_enabled", true); }
+    public void setOnlineEnabled(boolean v) { prefs.edit().putBoolean("online_enabled", v).apply(); }
+
     /** 网易云音源开关。 */
     public boolean sourceNetease() { return prefs.getBoolean("src_netease", true); }
     public void setSourceNetease(boolean v) { prefs.edit().putBoolean("src_netease", v).apply(); }
 
-    /** JOOX 音源开关。 */
-    public boolean sourceJoox() { return prefs.getBoolean("src_joox", true); }
-    public void setSourceJoox(boolean v) { prefs.edit().putBoolean("src_joox", v).apply(); }
+    /** 酷我音源开关。 */
+    public boolean sourceKuwo() { return prefs.getBoolean("src_kuwo", true); }
+    public void setSourceKuwo(boolean v) { prefs.edit().putBoolean("src_kuwo", v).apply(); }
+
+    /** QQ 音乐音源开关。 */
+    public boolean sourceQq() { return prefs.getBoolean("src_qq", true); }
+    public void setSourceQq(boolean v) { prefs.edit().putBoolean("src_qq", v).apply(); }
+
+    /** 酷狗音源开关。 */
+    public boolean sourceKugou() { return prefs.getBoolean("src_kugou", true); }
+    public void setSourceKugou(boolean v) { prefs.edit().putBoolean("src_kugou", v).apply(); }
+
+    /** 咪咕音源开关。 */
+    public boolean sourceMigu() { return prefs.getBoolean("src_migu", true); }
+    public void setSourceMigu(boolean v) { prefs.edit().putBoolean("src_migu", v).apply(); }
 
     /** 保存搜索历史。 */
     public boolean saveHistory() { return prefs.getBoolean("save_history", true); }

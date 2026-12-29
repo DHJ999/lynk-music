@@ -15,6 +15,10 @@ public final class Track {
     public final long size;
     public final String path;
     public final Uri uri;
+    /** 预计算时长文本，避免在 onDraw 里反复 String.format。 */
+    public final String durationLabel;
+    /** 预计算展示标题，避免在 onDraw 里 new File()/字符串截取。 */
+    public final String displayTitleText;
     /** 在线试听地址。非空表示这是在线条目，不走 MediaStore。 */
     public final String streamUrl;
 
@@ -31,8 +35,10 @@ public final class Track {
         this.artist = clean(artist, "未知艺术家");
         this.album = clean(album, "未知专辑");
         this.duration = Math.max(0, duration);
+        this.durationLabel = time(this.duration);
         this.size = Math.max(0, size);
         this.path = path == null ? "" : path;
+        this.displayTitleText = computeDisplayTitle(this.title, this.path);
         this.streamUrl = streamUrl;
         this.uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id);
     }
@@ -49,8 +55,13 @@ public final class Track {
     }
 
     public String displayTitle() {
+        return displayTitleText;
+    }
+
+    private static String computeDisplayTitle(String title, String path) {
         // 部分老 MP3 没有标题标签，MediaStore 会把文件名（含扩展名）当标题。
-        if (title.equalsIgnoreCase(new java.io.File(path).getName()) && title.lastIndexOf('.') > 0) {
+        String name = new java.io.File(path).getName();
+        if (title.equalsIgnoreCase(name) && title.lastIndexOf('.') > 0) {
             return title.substring(0, title.lastIndexOf('.'));
         }
         return title;

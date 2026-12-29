@@ -7,21 +7,31 @@ import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
 import android.graphics.Canvas;
+import android.graphics.RectF;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
+import android.os.SystemClock;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
 
 import java.util.ArrayList;
 import java.util.List;
 
 public final class MainActivity extends Activity implements MusicLibrary.Listener,
         PlayerService.Listener, ServiceConnection {
+    private static final long SEARCH_ANIM_MS = 300L;
     private MusicLibrary library;
     private PlayerView view;
+    private FrameLayout mainRoot;
+    private SearchOverlay searchOverlay;
+    private boolean searchOpen;
+    private boolean searchAnimating;
+    private boolean searchOpening;
+    private long searchAnimStart;
     private PlayerService player;
     private boolean bound;
     private final Handler handler = new Handler();
@@ -32,17 +42,27 @@ public final class MainActivity extends Activity implements MusicLibrary.Listene
                 t.setPriority(Thread.NORM_PRIORITY - 1);
                 return t;
             });
-    private OnlineSearch search;
-    private Downloader downloader;
+    /** 在线试听解析单独一条线程，避免被正在进行的下载任务堵住。 */
+    private final java.util.concurrent.ExecutorService previewWorker =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "lynk-preview");
+                t.setPriority(Thread.NORM_PRIORITY - 1);
+                return t;
+            });
+    private final java.util.Set<Downloader> activeDownloads = new java.util.HashSet<>();
     private Settings settings;
     private Library favorites;
     private boolean disclaimerShowing;
+    private boolean initialScanDone;
     private SettingsView settingsPage;
+    private boolean settingsPageShown;
+    private boolean resumedOnce;
     private int currentSafeTop = 112;
     private int currentSafeBottom = 160;
     private final Runnable clock = new Runnable() {
         @Override public void run() {
-            if (player != null && player.isPlaying()) view.tick();
+            // 搜索页完全展开时底层主界面不可见，无需刷新（回到主界面时再同步一次）。
+            if (player != null && player.isPlaying() && !searchOpen && !searchAnimating) view.tick();
             handler.postDelayed(this, 500);
         }
     };
@@ -77,6 +97,10 @@ public final class MainActivity extends Activity implements MusicLibrary.Listene
                 player.setQueue(tracks, id);
                 player.play(index, id);
             }
+            @Override public void playNext(Track track) {
+                if (player == null || track == null) return;
+                if (player.playNext(track)) toast("已设为下一首：" + track.displayTitle());
+            }
             @Override public void resetQueue() {
                 if (player != null) player.useFullLibrary(library.getTracks());
             }
@@ -90,41 +114,108 @@ public final class MainActivity extends Activity implements MusicLibrary.Listene
             @Override public void openSettings() { showSettings(); }
             @Override public void deleteLocal(Track track) { deleteLocalFile(track); }
         });
+        mainRoot = new FrameLayout(this);
+        mainRoot.addView(view, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        searchOverlay = new SearchOverlay(this, new SearchOverlay.Host() {
+            @Override public PlayerService player() { return player; }
+            @Override public Settings settings() { return settings; }
+            @Override public void onSearchBackRequested() { closeSearchPage(); }
+            @Override public void onSearchDownloadDone() { if (library != null) library.refresh(); }
+            @Override public void onOnlinePlayed(OnlineTrack track) {
+                if (view != null) view.recordOnlineRecent(track);
+            }
+            @Override public List<Track> recentQueue() {
+                return view == null ? new java.util.ArrayList<Track>() : view.recentTracks();
+            }
+            @Override public void showToast(String message) {
+                if (!isFinishing() && !isDestroyed()) toast(message);
+            }
+        });
+        mainRoot.addView(searchOverlay, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         library.addListener(this);
-        // 依设置决定是否自动扫描
-        if (settings.autoScan()) view.refresh();
         view.applySettings(settings);
         attachInsetsListener();
         handler.post(clock);
+        // 未同意当前版本协议：只显示协议页，不启动播放服务、不扫描曲库、不发起网络请求。
+        if (settings.consentVersion() < Policies.CONSENT_VERSION) {
+            showDisclaimer(false);
+            return;
+        }
         // 调试入口：adb shell am start -n com.duan.lynkmusic/.MainActivity -e open settings
         if (state == null && getIntent() != null
                 && "settings".equals(getIntent().getStringExtra("open"))) {
+            initialScanDone = true;
             showSettings();
+            ensureServiceStarted();
             return;
         }
-        // 未同意免责声明：直接铺全屏声明页，主界面根本不显示。
-        if (!settings.agreed()) {
-            showDisclaimer(false);
-        } else {
-            setContentView(view);
-            // 必须在 setContentView 之后：装饰视图还没挂上时 getInsetsController() 返回 null，
-            // 直接调会 NPE 崩在 onCreate 里（已在真机上复现）。
-            view.post(this::applyImmersive);
+        setContentView(mainRoot);
+        // 必须在 setContentView 之后：装饰视图还没挂上时 getInsetsController() 返回 null，
+        // 直接调会 NPE 崩在 onCreate 里（已在真机上复现）。
+        mainRoot.post(this::applyImmersive);
+        startInitialScanIfNeeded();
+    }
+
+    private boolean hasConsent() {
+        return settings != null && settings.consentVersion() >= Policies.CONSENT_VERSION;
+    }
+
+    private void startInitialScanIfNeeded() {
+        if (initialScanDone || settings == null) return;
+        initialScanDone = true;
+        if (settings.autoScan()) view.refresh();
+    }
+
+    private void ensureServiceStarted() {
+        // 先 startService 再 bindService：只 bind 的话 onStop 里 unbind 会直接销毁服务，
+        // 退出界面就断播。startService 让服务独立存活，bind 只用来拿回引用。
+        startService(new Intent(this, PlayerService.class));
+        if (!bound) {
+            bindService(new Intent(this, PlayerService.class), this, Context.BIND_AUTO_CREATE);
         }
     }
 
     @Override protected void onStart() {
         super.onStart();
-        // 先 startService 再 bindService：只 bind 的话 onStop 里 unbind 会直接销毁服务，
-        // 退出界面就断播。startService 让服务独立存活，bind 只用来拿回引用。
-        startService(new Intent(this, PlayerService.class));
-        bindService(new Intent(this, PlayerService.class), this, Context.BIND_AUTO_CREATE);
+        if (hasConsent()) ensureServiceStarted();
     }
 
     @Override protected void onResume() {
         super.onResume();
         if (view != null) view.setKeepScreenOn(true);
         applyImmersive();
+        boolean returnVisit = resumedOnce;
+        resumedOnce = true;
+        // 从搜索页下载或其它页面返回时自动刷新曲库，新歌立刻出现（同时兼顾 U 盘插拔）。
+        if (returnVisit && hasConsent() && initialScanDone && settings != null
+                && settings.autoScan()) {
+            library.refresh();
+        }
+    }
+
+    @Override public void onBackPressed() {
+        if (searchAnimating) return; // 动画期间禁止重复触发
+        if (searchOpen) {
+            closeSearchPage();
+            return;
+        }
+        // 已同意后从「关于」重读协议：返回键回到主界面，而不是直接退出 App。
+        if (disclaimerShowing) {
+            if (hasConsent()) {
+                enterApp();
+            } else {
+                super.onBackPressed();
+            }
+            return;
+        }
+        // 设置页内返回键回到主界面。
+        if (settingsPageShown) {
+            enterApp();
+            return;
+        }
+        super.onBackPressed();
     }
 
     /**
@@ -147,15 +238,15 @@ public final class MainActivity extends Activity implements MusicLibrary.Listene
             window.setDecorFitsSystemWindows(true);
         }
         // 状态栏/导航栏底色与界面一致，避免出现突兀的黑条
-        window.setStatusBarColor(0xFF0A0E14);
-        window.setNavigationBarColor(0xFF0A0E14);
+        window.setStatusBarColor(UiTheme.BG);
+        window.setNavigationBarColor(UiTheme.BG);
     }
 
     @Override public void onServiceConnected(ComponentName name, IBinder binder) {
         bound = true;
         player = ((PlayerService.Binder) binder).service();
         player.attach(library, this);
-        if (view != null) view.invalidate();
+        if (view != null) view.tick();
     }
 
     @Override public void onServiceDisconnected(ComponentName name) {
@@ -166,81 +257,189 @@ public final class MainActivity extends Activity implements MusicLibrary.Listene
     }
 
     @Override public void onLibraryChanged(List<Track> tracks, boolean loading, String error) {
+        // 旧版本用 MediaStore id 做喜欢/最近/歌单 key，曲库刷新后 id 会变；
+        // 这里统一迁移为「路径+大小+时长」稳定 key，并把旧数据搬过去。
+        if (favorites != null && tracks != null && !tracks.isEmpty()) {
+            favorites.migrateLocalKeys(tracks);
+        }
         if (player != null) player.adopt(tracks);
         if (view != null) view.updateLibrary(tracks, loading, error);
     }
 
-    @Override public void onPlayerChanged() { if (view != null) view.invalidate(); }
+    @Override public void onPlayerChanged() { if (view != null) view.tick(); }
 
     // ------------------------------------------------------------------
     // 在线搜索 / 试听 / 下载
     // ------------------------------------------------------------------
-    /** 打开独立搜索页。 */
+    /** 打开全屏搜索页：300ms 缓出 Canvas 过渡动画（窄胶囊拉伸下移 + 主界面元素散开）。 */
     private void openSearchPage() {
-        try {
-            startActivity(new android.content.Intent(this, SearchActivity.class));
-        } catch (Exception e) {
-            toast("无法打开搜索页");
+        if (settings != null && !settings.onlineEnabled()) {
+            toast("在线音乐已在设置中关闭");
+            return;
         }
+        if (searchOpen || searchAnimating || searchOverlay == null || view == null) return;
+        RectF origin = new RectF();
+        view.getHeaderSearchRect(origin);
+        searchOverlay.prepareOpen(origin);
+        searchOverlay.setOpenAmount(0f);
+        searchOverlay.setVisibility(View.VISIBLE);
+        view.setEnabled(false);
+        searchOpen = true;
+        searchAnimating = true;
+        searchOpening = true;
+        searchAnimStart = SystemClock.uptimeMillis();
+        view.setSearchMorph(0f);
+        mainRoot.postOnAnimation(searchAnimTick);
     }
 
-    private void startOnlineSearch(final String keyword) {
-        final String trimmed = keyword == null ? "" : keyword.trim();
-        if (trimmed.length() == 0) return;
-        cancelOnlineWork();
-        view.onlineStart(trimmed);
-        search = new OnlineSearch();
-        search.setSettings(settings);
-        final OnlineSearch current = search;
-        worker.execute(() -> current.search(trimmed, new OnlineSearch.Callback() {
-            @Override public void onItem(final OnlineTrack track) {
-                handler.post(() -> view.onlineAppend(track));
-            }
-            @Override public void onDone(final int total, final String error) {
-                handler.post(() -> view.onlineFinish(total, error));
-            }
-        }));
+    private void closeSearchPage() {
+        if (searchAnimating || !searchOpen || searchOverlay == null) return;
+        searchOpen = false;
+        searchAnimating = true;
+        searchOpening = false;
+        searchAnimStart = SystemClock.uptimeMillis();
+        searchOverlay.beginClose();
+        mainRoot.postOnAnimation(searchAnimTick);
     }
 
-    /** 点行 = 流式试听。车机直接播音频直链。 */
+    private final Runnable searchAnimTick = new Runnable() {
+        @Override public void run() {
+            if (!searchAnimating || mainRoot == null) return;
+            long elapsed = SystemClock.uptimeMillis() - searchAnimStart;
+            float raw = Math.max(0f, Math.min(1f, elapsed / (float) SEARCH_ANIM_MS));
+            // 约 300ms 缓出曲线（easeOutCubic）：搜索框 Rect 位置/尺寸 + 透明度 + 位移 Canvas 插值
+            float eased = 1f - (1f - raw) * (1f - raw) * (1f - raw);
+            float p = searchOpening ? eased : 1f - eased;
+            if (view != null) view.setSearchMorph(p);
+            if (searchOverlay != null) searchOverlay.setOpenAmount(p);
+            if (raw >= 1f) {
+                searchAnimating = false;
+                if (searchOpening) {
+                    searchOpen = true;
+                    searchOverlay.finishOpen();
+                } else {
+                    searchOpen = false;
+                    searchOverlay.finishClose();
+                    if (view != null) {
+                        view.setSearchMorph(0f);
+                        view.setEnabled(true);
+                        view.tick();
+                        view.invalidate();
+                    }
+                }
+            } else {
+                mainRoot.postOnAnimation(this);
+            }
+        }
+    };
+
+    /** 点行 = 流式试听。搜索阶段只拿到元数据，这里先解析直链（失败自动切源）再播。 */
     private void preview(final OnlineTrack track) {
-        if (player == null || !track.hasDirectUrl()) return;
-        Track online = new Track(-System.nanoTime(), 0L, track.songName, track.singers,
-                track.album, 0L, 0L, "", track.directUrl);
-        java.util.List<Track> single = new java.util.ArrayList<>();
-        single.add(online);
+        if (player == null || track == null) return;
+        if (track.hasDirectUrl()) {
+            playOnline(track);
+            return;
+        }
+        final OnlineSearch engine = new OnlineSearch(this);
+        engine.setSettings(settings);
+        previewWorker.execute(() -> {
+            try {
+                final OnlineTrack ready = engine.resolve(track, settings.losslessFirst());
+                handler.post(() -> playOnline(ready));
+            } catch (final SourceException e) {
+                handler.post(() -> toast(e.getMessage()));
+            } catch (final Exception e) {
+                handler.post(() -> toast("无法播放：网络请求失败"));
+            }
+        });
+    }
+
+    private void playOnline(OnlineTrack track) {
+        if (player == null || track == null || !track.hasDirectUrl()) return;
+        if (view != null) view.recordOnlineRecent(track);
+        java.util.List<Track> queue = view == null
+                ? new java.util.ArrayList<Track>() : view.recentTracks();
+        int index = -1;
+        for (int i = 0; i < queue.size(); i++) {
+            Track item = queue.get(i);
+            if (item.isOnline() && track.songName.equals(item.title)
+                    && track.singers.equals(item.artist)) {
+                index = i;
+                break;
+            }
+        }
+        if (index < 0) {
+            Track online = new Track(-System.nanoTime(), 0L, track.songName, track.singers,
+                    track.album, 0L, 0L, "", track.directUrl);
+            queue = new java.util.ArrayList<>();
+            queue.add(online);
+            index = 0;
+        }
         long id = System.nanoTime();
-        player.setQueue(single, id);
-        player.play(0, id);
+        player.setQueue(queue, id);
+        player.play(index, id);
     }
 
     private void startDownload(final OnlineTrack track) {
-        if (!track.hasDirectUrl()) return;
-        final String key = track.token;
-        view.downloadStart(key);
-        downloader = new Downloader();
-        final Downloader current = downloader;
+        if (track == null) return;
+        toast("开始下载：" + track.songName + " - " + track.singers);
+        final Downloader current = new Downloader();
+        activeDownloads.add(current);
         current.setScanAfterDownload(settings.scanAfterDownload());
         current.setOverwrite(settings.overwriteExisting());
-        worker.execute(() -> current.download(getApplicationContext(), track, new Downloader.Callback() {
-            @Override public void onProgress(final long done, final long total) {
-                handler.post(() -> view.downloadProgress(key, done, total));
+        final OnlineSearch engine = new OnlineSearch(this);
+        engine.setSettings(settings);
+        worker.execute(() -> {
+            if (current.isCancelled()) {
+                handler.post(() -> activeDownloads.remove(current));
+                return;
             }
-            @Override public void onDone(final java.io.File file, final String error) {
-                handler.post(() -> {
-                    view.downloadFinish(key, error.isEmpty(), error);
-                    if (error.isEmpty()) {
-                        // 下载成功后刷新本地曲库，新歌立刻出现在「本地」里。
-                        library.refresh();
-                    }
-                });
+            OnlineTrack ready = track;
+            if (!track.hasDirectUrl()) {
+                try {
+                    ready = engine.resolve(track, settings.losslessFirst());
+                } catch (final SourceException e) {
+                    handler.post(() -> {
+                        activeDownloads.remove(current);
+                        if (!isFinishing() && !isDestroyed()) toast("下载失败：" + e.getMessage());
+                    });
+                    return;
+                } catch (final Exception e) {
+                    handler.post(() -> {
+                        activeDownloads.remove(current);
+                        if (!isFinishing() && !isDestroyed()) toast("下载失败：无法解析播放地址");
+                    });
+                    return;
+                }
             }
-        }));
+            if (current.isCancelled()) {
+                handler.post(() -> activeDownloads.remove(current));
+                return;
+            }
+            final OnlineTrack target = ready;
+            current.download(getApplicationContext(), target, new Downloader.Callback() {
+                @Override public void onProgress(final long done, final long total) { }
+                @Override public void onDone(final java.io.File file, final String error) {
+                    handler.post(() -> {
+                        activeDownloads.remove(current);
+                        if (isFinishing() || isDestroyed()) return;
+                        if (error.isEmpty()) {
+                            toast("下载完成：" + (file == null ? track.songName : file.getName()));
+                            // 下载成功后刷新本地曲库，新歌立刻出现在「本地」里。
+                            library.refresh();
+                            if (settingsPage != null) settingsPage.refreshStorageStats();
+                        } else if (error.length() > 0) {
+                            toast("下载失败：" + error);
+                        }
+                    });
+                }
+            });
+        });
     }
 
     private void cancelOnlineWork() {
-        if (search != null) { search.cancel(); search = null; }
-        if (downloader != null) { downloader.cancel(); downloader = null; }
+        for (Downloader d : new java.util.ArrayList<>(activeDownloads)) d.cancel();
+        activeDownloads.clear();
     }
 
     /** 长按标题区 = 重新阅读免责声明与项目说明。 */
@@ -257,14 +456,22 @@ public final class MainActivity extends Activity implements MusicLibrary.Listene
         if (isFinishing()) return;
         final DisclaimerView page = new DisclaimerView(this, new DisclaimerView.Actions() {
             @Override public void onAgree() {
-                settings.saveAgreed(true);
-                if (!canDismiss) enterApp();
+                if (!canDismiss) {
+                    settings.saveConsentVersion(Policies.CONSENT_VERSION);
+                    enterApp();
+                } else {
+                    disclaimerShowing = false;
+                    enterApp();
+                }
             }
             @Override public void onDecline() {
                 if (canDismiss) return;
                 finish();
             }
-        });
+            @Override public void openUrl(String url) {
+                openExternalUrl(url);
+            }
+        }, canDismiss);
         if (canDismiss) {
             // 已同意后再查看：给一个返回手势
             page.setOnKeyListener((v, keyCode, event) -> {
@@ -279,11 +486,21 @@ public final class MainActivity extends Activity implements MusicLibrary.Listene
         disclaimerShowing = true;
     }
 
+    private void openExternalUrl(String url) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url));
+            startActivity(intent);
+        } catch (Exception e) {
+            toast("无法打开链接：" + url);
+        }
+    }
+
     /** 进入主界面。 */
     private void enterApp() {
         if (view == null) return;
         boolean firstEnter = disclaimerShowing;
         disclaimerShowing = false;
+        settingsPageShown = false;
         if (firstEnter && settings != null) {
             // 依设置打开默认视图（只在首次进入时应用，避免从设置返回时跳视图）
             int dv = settings.defaultView();
@@ -291,8 +508,11 @@ public final class MainActivity extends Activity implements MusicLibrary.Listene
             else if (dv == 2) view.showPlaylists();
             else view.showLocal();
         }
-        setContentView(view);
-        view.post(this::applyImmersive);
+        setContentView(mainRoot);
+        mainRoot.post(this::applyImmersive);
+        // 首次同意协议后才启动播放服务和自动扫描曲库
+        if (hasConsent()) ensureServiceStarted();
+        startInitialScanIfNeeded();
         // 主界面淡入，与设置页的退场衔接
         view.setAlpha(0f);
         view.animate().alpha(1f).setDuration(180).start();
@@ -350,6 +570,7 @@ public final class MainActivity extends Activity implements MusicLibrary.Listene
                     int n = deleteContents(Downloader.targetDir());
                     toast("已删除 " + n + " 个文件");
                     library.refresh();
+                    if (settingsPage != null) settingsPage.refreshStorageStats();
                 });
             }
             @Override public void onUninstall() {
@@ -369,6 +590,14 @@ public final class MainActivity extends Activity implements MusicLibrary.Listene
                 }
             }
             @Override public void onAbout() { showDisclaimer(true); }
+            @Override public void openUrl(String url) { openExternalUrl(url); }
+            @Override public void openSupport() {
+                try {
+                    startActivity(new Intent(MainActivity.this, SupportActivity.class));
+                } catch (Exception e) {
+                    toast("无法打开赞赏页");
+                }
+            }
             @Override public void onSettingsChanged() {
                 // 设置改动后立刻生效：重新应用窗口标志 + 让主界面重算布局
                 applyImmersive();
@@ -379,6 +608,7 @@ public final class MainActivity extends Activity implements MusicLibrary.Listene
             }
         });
         settingsPage = page;
+        settingsPageShown = true;
         page.setSafeInsets(currentSafeTop, currentSafeBottom);
         setContentView(page);
         // 设置页入场动画：淡入 + 轻微上移，避免生硬切换
@@ -449,9 +679,8 @@ public final class MainActivity extends Activity implements MusicLibrary.Listene
         } catch (Exception ignored) { }
 
         // 2) 清理下载目录与缓存目录
-        int removed = 0;
-        removed += deleteContents(Downloader.targetDir());
-        removed += deleteContents(Downloader.tempDir());
+        deleteContents(Downloader.targetDir());
+        deleteContents(Downloader.tempDir());
 
         // 3) 清理喜欢 / 歌单等记录
         try {
@@ -504,7 +733,7 @@ public final class MainActivity extends Activity implements MusicLibrary.Listene
         if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0 && player != null) {
             switch (event.getKeyCode()) {
                 case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE: player.toggle(); return true;
-                case KeyEvent.KEYCODE_MEDIA_PLAY: player.toggle(); return true;
+                case KeyEvent.KEYCODE_MEDIA_PLAY: player.play(); return true;
                 case KeyEvent.KEYCODE_MEDIA_PAUSE: player.pause(); return true;
                 case KeyEvent.KEYCODE_MEDIA_NEXT: player.next(); return true;
                 case KeyEvent.KEYCODE_MEDIA_PREVIOUS: player.previous(); return true;
@@ -526,8 +755,13 @@ public final class MainActivity extends Activity implements MusicLibrary.Listene
 
     @Override protected void onDestroy() {
         handler.removeCallbacksAndMessages(null);
+        if (mainRoot != null) mainRoot.removeCallbacks(searchAnimTick);
+        searchAnimating = false;
+        if (searchOverlay != null) searchOverlay.destroy();
         cancelOnlineWork();
+        if (favorites != null) favorites.destroy();
         worker.shutdownNow();
+        previewWorker.shutdownNow();
         library.removeListener(this);
         library.destroy();
         view.destroy();

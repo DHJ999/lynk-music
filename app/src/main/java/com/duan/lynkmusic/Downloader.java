@@ -40,7 +40,8 @@ public final class Downloader {
 
     private volatile HttpURLConnection connection;
     private volatile boolean cancelled;
-    private volatile File currentPart;
+
+    public boolean isCancelled() { return cancelled; }
 
     public void cancel() {
         cancelled = true;
@@ -48,12 +49,7 @@ public final class Downloader {
         if (c != null) {
             try { c.disconnect(); } catch (Exception ignored) { }
         }
-        // 取消时立刻清掉临时文件，不留垃圾在 MusicTemp。
-        File part = currentPart;
-        if (part != null && part.exists()) {
-            //noinspection ResultOfMethodCallIgnored
-            part.delete();
-        }
+        // 临时 .part 文件统一由下载线程 finally 块关闭流后再删除，避免跨线程删写竞态。
     }
 
     private static File downloadRoot() {
@@ -93,9 +89,14 @@ public final class Downloader {
     }
 
     public void download(final Context context, final OnlineTrack track, final Callback callback) {
-        cancelled = false;
+        if (cancelled) {
+            callback.onDone(null, "");
+            return;
+        }
         File part = null;
         File dst = null;
+        File backup = null;
+        boolean success = false;
         HttpURLConnection conn = null;
         InputStream input = null;
         FileOutputStream output = null;
@@ -117,7 +118,6 @@ public final class Downloader {
             }
             dst = new File(finalDir, track.fileName());
             part = new File(tmpDir, track.fileName() + ".part");
-            currentPart = part;
 
             // 车机直连音频 CDN，不再经过电脑后端。
             String url = track.directUrl;
@@ -131,12 +131,17 @@ public final class Downloader {
             conn.setInstanceFollowRedirects(true);
 
             int code = conn.getResponseCode();
+            if (cancelled) {
+                callback.onDone(null, "");
+                return;
+            }
             if (code != 200 && code != 206) {
                 callback.onDone(null, "下载失败：音频服务器 HTTP " + code);
                 return;
             }
 
-            long total = conn.getContentLength();
+            long total = android.os.Build.VERSION.SDK_INT >= 24
+                    ? conn.getContentLengthLong() : conn.getContentLength();
             long downloaded = 0;
             byte[] buffer = new byte[64 * 1024];
             input = conn.getInputStream();
@@ -166,11 +171,32 @@ public final class Downloader {
                 return;
             }
 
-            // 依设置决定覆盖或重命名
+            // 写入真实 ID3 标签（MP3）：部分音源文件自带错误标签（如歌名/歌手为 kuwo），
+            // MediaStore 入库后会显示错误，这里在落盘前统一重写 TIT2/TPE1/TALB。
+            try {
+                String lowerName = track.fileName().toLowerCase(java.util.Locale.ROOT);
+                if (lowerName.endsWith(".mp3")) {
+                    String tagAlbum = "未知专辑".equals(track.album) ? "" : track.album;
+                    Id3TagWriter.write(part, track.songName, track.singers, tagAlbum);
+                }
+            } catch (Exception ignored) {
+                // 标签写入失败不阻断下载，后续仍有 DownloadMetaStore / 文件名纠正兜底
+            }
+
+            // 依设置决定覆盖或重命名。覆盖时不能先删原文件：先把原文件改名为 .bak，
+            // 新文件完整落盘后再删备份；中途失败/取消则把备份还原，原文件不丢。
             if (dst.exists()) {
                 if (overwrite) {
-                    //noinspection ResultOfMethodCallIgnored
-                    dst.delete();
+                    backup = new File(finalDir, dst.getName() + ".bak");
+                    if (backup.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        backup.delete();
+                    }
+                    if (!dst.renameTo(backup)) {
+                        backup = null;
+                        callback.onDone(null, "无法替换已有文件（原文件备份失败）");
+                        return;
+                    }
                 } else {
                     String base = track.fileName();
                     int dot = base.lastIndexOf('.');
@@ -208,13 +234,26 @@ public final class Downloader {
                 part.delete();
             }
             part = null;
-            currentPart = null;
 
             // 最终确认：文件必须真的落了盘，否则不能报成功。
             if (!dst.exists() || dst.length() <= 0) {
+                restoreBackup(backup, dst);
+                backup = null;
                 callback.onDone(null, "文件写入失败，请检查存储空间");
                 return;
             }
+            if (backup != null && backup.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                backup.delete();
+            }
+            backup = null;
+            success = true;
+
+            // 记录真实元数据，供 MusicLibrary 扫描时纠正 MediaStore 标签（尤其非 MP3 或标签未生效的情况）
+            try {
+                String metaAlbum = "未知专辑".equals(track.album) ? "" : track.album;
+                DownloadMetaStore.record(context, dst, track.songName, track.singers, metaAlbum);
+            } catch (Exception ignored) { }
 
             // 关键一步：不通知扫描，MediaStore 不会有这条记录，曲库里就看不到。
             try {
@@ -236,13 +275,28 @@ public final class Downloader {
             if (input != null) { try { input.close(); } catch (Exception ignored) { } }
             if (conn != null) conn.disconnect();
             connection = null;
-            currentPart = null;
             // 失败或取消时清掉半成品，不留垃圾在 MusicTemp 里。
             if (part != null && part.exists()) {
                 //noinspection ResultOfMethodCallIgnored
                 part.delete();
             }
+            // 覆盖过程中失败/取消：还原已备份的原文件
+            if (!success && backup != null && backup.exists()) {
+                restoreBackup(backup, dst);
+            }
         }
+    }
+
+    private static void restoreBackup(File backup, File dst) {
+        if (backup == null || !backup.exists()) return;
+        try {
+            if (dst != null && dst.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                dst.delete();
+            }
+            //noinspection ResultOfMethodCallIgnored
+            backup.renameTo(dst);
+        } catch (Exception ignored) { }
     }
 
     public static String humanSize(long bytes) {

@@ -8,6 +8,9 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.drawable.Drawable;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
@@ -20,6 +23,8 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.util.Log;
+import android.view.KeyEvent;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -31,6 +36,7 @@ public final class PlayerService extends Service implements
         MediaPlayer.OnPreparedListener, MediaPlayer.OnCompletionListener,
         MediaPlayer.OnErrorListener, AudioManager.OnAudioFocusChangeListener {
     public static final String ACTION_PLAY = "com.duan.lynkmusic.PLAY";
+    public static final String ACTION_PAUSE = "com.duan.lynkmusic.PAUSE";
     public static final String ACTION_NEXT = "com.duan.lynkmusic.NEXT";
     public static final String ACTION_PREVIOUS = "com.duan.lynkmusic.PREVIOUS";
     public static final String EXTRA_INDEX = "index";
@@ -52,6 +58,7 @@ public final class PlayerService extends Service implements
     private Settings settings;
     private List<Track> queue = new ArrayList<>();
     private Track current;
+    private Bitmap appIcon;
     private int index = -1;
     private int pendingSeek;
     private boolean prepared;
@@ -68,6 +75,19 @@ public final class PlayerService extends Service implements
     private long listId;
     private int bindCount;
     private boolean customQueue;
+    /** 用户通过「下一首播放」指定的曲目 key；下一次切歌/自动播完优先消费。 */
+    private String queuedNextKey = "";
+    /** 在线流 prepareAsync 超时保护：过期快照直链可能一直不返回，避免卡在 0:00。 */
+    private static final long PREPARE_TIMEOUT_MS = 15000L;
+    private int prepareSeq;
+    /** 临时音频焦点丢失（导航播报）前正在播放：焦点恢复后自动续播。 */
+    private boolean resumeOnFocusGain;
+    /** 方向盘媒体键由系统 InputService 自定义分发，只有本应用当前在播/前台/刚暂停时接管。 */
+    private boolean steeringOwner;
+    private SteeringWheelInput steeringInput;
+    /** 连续解码失败计数：整队列损坏时最多尝试一轮，避免无限切歌。 */
+    private int consecutiveErrors;
+    private boolean errorSkipPending;
 
     private final Runnable ticker = new Runnable() {
         @Override public void run() {
@@ -94,13 +114,43 @@ public final class PlayerService extends Service implements
         session = new MediaSession(this, "lynk-music");
         session.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
         session.setCallback(new MediaSession.Callback() {
-            @Override public void onPlay() { toggle(); }
+            // onPlay 是明确的「播放」指令，必须播放/续播，不能按 toggle 语义把正在播的暂停
+            @Override public void onPlay() { play(); }
             @Override public void onPause() { pause(); }
             @Override public void onSkipToNext() { next(); }
             @Override public void onSkipToPrevious() { previous(); }
             @Override public void onStop() { pause(); }
             @Override public void onSeekTo(long position) { seek((int) position); }
+
+            // 兼容老式车机/蓝牙方控：部分系统不走向上派发的 onPlay/onNext，
+            // 而是把 ACTION_MEDIA_BUTTON 的 KeyEvent 直接交给 onMediaButtonEvent。
+            @Override public boolean onMediaButtonEvent(Intent intent) {
+                if (intent != null) {
+                    KeyEvent ev = intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
+                    if (ev != null && ev.getAction() == KeyEvent.ACTION_DOWN) {
+                        switch (ev.getKeyCode()) {
+                            case KeyEvent.KEYCODE_MEDIA_PLAY: play(); return true;
+                            case KeyEvent.KEYCODE_MEDIA_PAUSE: pause(); return true;
+                            case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE: toggle(); return true;
+                            case KeyEvent.KEYCODE_HEADSETHOOK: toggle(); return true;
+                            case KeyEvent.KEYCODE_MEDIA_NEXT: next(); return true;
+                            case KeyEvent.KEYCODE_MEDIA_PREVIOUS: previous(); return true;
+                            default: break;
+                        }
+                    }
+                }
+                return super.onMediaButtonEvent(intent);
+            }
         });
+        // 服务存活期间保持 active：暂停时也不关闭，方控/车机媒体卡片才能随时唤起续播。
+        session.setActive(true);
+        steeringInput = new SteeringWheelInput(this, new SteeringWheelInput.Callback() {
+            @Override public void onSteeringShortClick(int keyCode) {
+                // onTransact 运行在 Binder 线程池，切回主线程避免并发改播放状态或非 UI 线程 invalidate 崩溃
+                handler.post(() -> handleSteeringShortClick(keyCode));
+            }
+        });
+        steeringInput.bind();
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "lynk-music:playback");
         wakeLock.setReferenceCounted(false);
@@ -137,7 +187,11 @@ public final class PlayerService extends Service implements
         } else if (current != null) {
             index = -1;
             for (int i = 0; i < queue.size(); i++) {
-                if (queue.get(i).id == current.id) { index = i; break; }
+                if (queue.get(i).id == current.id) {
+                    index = i;
+                    current = queue.get(i); // 曲库刷新可能修正了标签/路径，同步更新当前对象
+                    break;
+                }
             }
             if (index < 0 && player != null && prepared) {
                 // 拔 U 盘或曲目被删：立即释放失效 fd，避免一直播到 I/O 错误。
@@ -176,16 +230,38 @@ public final class PlayerService extends Service implements
         // 点击搜索子列表时，Activity 已先把该过滤列表设为 queue。
         if (sourceListId != 0 && listId != sourceListId) return;
         if (selected < 0 || selected >= queue.size()) return;
+        queuedNextKey = "";
         index = selected;
         current = queue.get(index);
         error = "";
         pendingSeek = 0;
+        consecutiveErrors = 0;
+        errorSkipPending = false;
         startCurrent(true);
+    }
+
+    /** 播放/继续播放。方向盘 Play 键、MediaSession onPlay 都走这里。 */
+    public void play() {
+        resumeOnFocusGain = false;
+        if (current == null) {
+            if (!queue.isEmpty()) play(index >= 0 && index < queue.size() ? index : 0, listId);
+            return;
+        }
+        if (isPlaying()) return;
+        if (prepared && player != null) {
+            if (requestFocus()) {
+                playWhenPrepared = true;
+                startInternal();
+            }
+        } else {
+            startCurrent(true);
+        }
     }
 
     public void setQueue(List<Track> tracks, long id) {
         queue = new ArrayList<>(tracks);
         listId = id;
+        queuedNextKey = "";
         customQueue = !queue.isEmpty();
         index = -1;
         for (int i = 0; i < queue.size(); i++) {
@@ -196,6 +272,7 @@ public final class PlayerService extends Service implements
     /** 回到全库队列，供「播放全部」或用户主动重置时使用。 */
     public void useFullLibrary(List<Track> tracks) {
         customQueue = false;
+        queuedNextKey = "";
         queue = new ArrayList<>(tracks);
         index = -1;
         for (int i = 0; i < queue.size(); i++) {
@@ -204,22 +281,94 @@ public final class PlayerService extends Service implements
         notifyListeners();
     }
 
+    private static String trackIdentity(Track track) {
+        if (track == null) return "";
+        if (track.isOnline()) return "O:" + track.title + "|" + track.artist;
+        return Library.keyOf(track);
+    }
+
+    private int indexOfQueuedNext() {
+        if (queuedNextKey.length() == 0) return -1;
+        for (int i = 0; i < queue.size(); i++) {
+            if (trackIdentity(queue.get(i)).equals(queuedNextKey)) return i;
+        }
+        queuedNextKey = "";
+        return -1;
+    }
+
+    /**
+     * 把曲目插到当前曲目后面，作为下一首播放。
+     * 不立刻打断当前播放；空队列/无当前曲目时直接开始播放。
+     * 顺序/列表循环/单曲循环/随机模式都优先消费这一首，之后再恢复设定顺序。
+     */
+    public boolean playNext(Track track) {
+        if (track == null) return false;
+        String targetKey = trackIdentity(track);
+        if (targetKey.length() == 0) return false;
+        if (queue.isEmpty() || current == null || index < 0 || index >= queue.size()) {
+            queue = new ArrayList<>();
+            queue.add(track);
+            index = 0;
+            current = track;
+            customQueue = true;
+            queuedNextKey = "";
+            pendingSeek = 0;
+            consecutiveErrors = 0;
+            errorSkipPending = false;
+            startCurrent(true);
+            persist();
+            notifyListeners();
+            return true;
+        }
+        String currentKey = trackIdentity(current);
+        if (targetKey.equals(currentKey)) return false;
+
+        for (int i = queue.size() - 1; i >= 0; i--) {
+            if (trackIdentity(queue.get(i)).equals(targetKey)) queue.remove(i);
+        }
+        int curIdx = -1;
+        for (int i = 0; i < queue.size(); i++) {
+            if (queue.get(i) == current || trackIdentity(queue.get(i)).equals(currentKey)) {
+                curIdx = i;
+                break;
+            }
+        }
+        if (curIdx < 0) {
+            queue.add(0, current);
+            curIdx = 0;
+        }
+        index = curIdx;
+        queue.add(Math.min(queue.size(), curIdx + 1), track);
+        queuedNextKey = targetKey;
+        customQueue = true;
+        persist();
+        notifyListeners();
+        return true;
+    }
+
     public void toggle() {
         if (current == null) {
             if (!queue.isEmpty()) play(0, listId);
             return;
         }
         if (isPlaying()) pause();
-        else if (prepared && player != null) {
-            if (requestFocus()) startInternal();
-        } else startCurrent(true);
+        else play();
     }
 
+    /** 用户主动暂停：临时焦点续播标记一并清掉。 */
     public void pause() {
+        resumeOnFocusGain = false;
+        pauseInternal();
+    }
+
+    /** 内部暂停：不改变「导航播报后是否续播」的标记。 */
+    private void pauseInternal() {
         playWhenPrepared = false;
         if (player != null && prepared) {
             try { player.pause(); pendingSeek = player.getCurrentPosition(); } catch (Exception ignored) { }
         }
+        // 暂停即释放 WakeLock，锁屏/息屏后不再白白耗电
+        releaseWakeLock();
         persist();
         updateSession();
         // 暂停时不要把服务踢出前台：一旦 stopForeground，通知消失，
@@ -230,9 +379,17 @@ public final class PlayerService extends Service implements
     }
 
     public void next() {
+        consecutiveErrors = 0;
+        errorSkipPending = false;
+        nextInternal();
+    }
+
+    private void nextInternal() {
         if (queue.isEmpty()) return;
-        int target;
-        if (playMode == MODE_SHUFFLE && queue.size() > 1) {
+        int target = indexOfQueuedNext();
+        if (target >= 0) {
+            queuedNextKey = "";
+        } else if (playMode == MODE_SHUFFLE && queue.size() > 1) {
             target = random.nextInt(queue.size() - 1);
             if (target >= index) target++;
         } else if (playMode == MODE_LOOP_ONE) {
@@ -253,9 +410,12 @@ public final class PlayerService extends Service implements
     }
 
     public void previous() {
+        queuedNextKey = "";
         // 播放超过 4 秒时，上一首 = 回到本曲开头（与主流播放器一致）
         if (position() > 4000 && player != null && prepared) { seek(0); return; }
         if (queue.isEmpty()) return;
+        consecutiveErrors = 0;
+        errorSkipPending = false;
 
         if (playMode == MODE_SHUFFLE && queue.size() > 1) {
             // 随机模式也随机取，不能线性后退
@@ -306,7 +466,13 @@ public final class PlayerService extends Service implements
                 } else {
                     player.setDataSource(this, current.uri);
                 }
+                final int seq = ++prepareSeq;
                 player.prepareAsync();
+                handler.postDelayed(() -> {
+                    if (seq == prepareSeq && !prepared && current != null) {
+                        onPrepareTimeout();
+                    }
+                }, PREPARE_TIMEOUT_MS);
             } catch (IOException | RuntimeException e) {
                 fail("无法读取曲目");
                 return;
@@ -318,8 +484,11 @@ public final class PlayerService extends Service implements
     }
 
     @Override public void onPrepared(MediaPlayer ignored) {
+        prepareSeq++;
         prepared = true;
         error = "";
+        consecutiveErrors = 0;
+        errorSkipPending = false;
         if (pendingSeek > 0 && pendingSeek < player.getDuration() - 1000) player.seekTo(pendingSeek);
         // 焦点在 prepare 期间可能已被别处以 GAIN 之外的等级回传；这里必须补请求一次，
         // 否则会出现「prepared 完成了但永远不 start」的静默卡死。
@@ -336,6 +505,7 @@ public final class PlayerService extends Service implements
         if (player == null || !prepared) return;
         try {
             player.start();
+            steeringOwner = true;
             if (!wakeLock.isHeld()) wakeLock.acquire(4 * 60 * 60 * 1000L);
             session.setActive(true);
             updateSession();
@@ -347,6 +517,11 @@ public final class PlayerService extends Service implements
     }
 
     @Override public void onCompletion(MediaPlayer ignored) {
+        consecutiveErrors = 0;
+        if (indexOfQueuedNext() >= 0) {
+            nextInternal();
+            return;
+        }
         if (playMode == MODE_LOOP_ONE) { seek(0); startInternal(); return; }
         if (playMode == MODE_SEQUENTIAL && index == queue.size() - 1) {
             pendingSeek = 0;
@@ -354,14 +529,69 @@ public final class PlayerService extends Service implements
             pause();
             return;
         }
-        next();
+        nextInternal();
     }
 
     @Override public boolean onError(MediaPlayer ignored, int what, int extra) {
-        fail("解码失败 (" + what + "/" + extra + ")");
-        // 单个损坏文件不阻断后续曲目，连续错误最多尝试当前队列一次。
-        if (queue.size() > 1) handler.postDelayed(this::next, 500);
+        prepareSeq++;
+        consecutiveErrors++;
+        prepared = false;
+        playWhenPrepared = false;
+        releasePlayer();
+        updateSession();
+        updateNotification();
+        notifyListeners();
+        // 单个损坏文件不阻断后续曲目；但整队列都坏时最多尝试一轮，避免无限切歌。
+        if (queue.size() > 1 && consecutiveErrors < queue.size() && !errorSkipPending) {
+            error = "解码失败 (" + what + "/" + extra + ")，已跳到下一首";
+            errorSkipPending = true;
+            handler.postDelayed(() -> {
+                errorSkipPending = false;
+                if (queue.isEmpty()) return;
+                skipAfterError();
+            }, 500);
+        } else {
+            fail("队列中的曲目均无法播放");
+        }
         return true;
+    }
+
+    /** 在线地址超时未 prepare 完成：提示并跳到下一首，避免永远停在暂停 0:00。 */
+    private void onPrepareTimeout() {
+        if (prepared) return;
+        prepared = false;
+        playWhenPrepared = false;
+        releasePlayer();
+        consecutiveErrors++;
+        updateSession();
+        updateNotification();
+        notifyListeners();
+        if (queue.size() > 1 && consecutiveErrors < queue.size() && !errorSkipPending) {
+            error = "加载超时，已跳到下一首";
+            errorSkipPending = true;
+            handler.postDelayed(() -> {
+                errorSkipPending = false;
+                if (queue.isEmpty()) return;
+                skipAfterError();
+            }, 500);
+        } else {
+            fail("在线曲目加载超时");
+        }
+    }
+
+    /** 损坏曲目自动跳过：无论播放模式都推进到下一首（末尾回绕），避免卡在同一首。 */
+    private void skipAfterError() {
+        if (queue.isEmpty()) return;
+        if (playMode == MODE_SHUFFLE && queue.size() > 1) {
+            int target = random.nextInt(queue.size() - 1);
+            if (target >= index) target++;
+            index = target;
+        } else {
+            index = (Math.max(0, index) + 1) % queue.size();
+        }
+        current = queue.get(index);
+        pendingSeek = 0;
+        startCurrent(true);
     }
 
     private void fail(String message) {
@@ -397,19 +627,39 @@ public final class PlayerService extends Service implements
 
     @Override public void onAudioFocusChange(int change) {
         focus = change;
-        if (change == AudioManager.AUDIOFOCUS_LOSS) pause();
-        else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) pause();
-        else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
-            // 依设置决定：压低音量还是直接暂停（导航播报时尤其明显）
+        if (change == AudioManager.AUDIOFOCUS_LOSS) {
+            // 永久失去焦点：不自动续播
+            resumeOnFocusGain = false;
+            steeringOwner = false;
+            pauseInternal();
+        } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            // 导航播报等临时打断：记住打断前在播，焦点恢复后自动续播
+            if (isPlaying()) {
+                resumeOnFocusGain = true;
+                pauseInternal();
+            } else if (playWhenPrepared) {
+                resumeOnFocusGain = true;
+            }
+        } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+            // 依设置决定：压低音量还是暂停（导航播报时尤其明显）
             boolean duck = settings == null || settings.duckOnFocusLoss();
             if (duck) {
                 if (player != null) player.setVolume(0.22f, 0.22f);
-            } else {
-                pause();
+            } else if (isPlaying()) {
+                resumeOnFocusGain = true;
+                pauseInternal();
             }
         } else if (change == AudioManager.AUDIOFOCUS_GAIN) {
             if (player != null) player.setVolume(1f, 1f);
-            if (playWhenPrepared && prepared) startInternal();
+            if (resumeOnFocusGain) {
+                resumeOnFocusGain = false;
+                if (prepared && player != null) {
+                    playWhenPrepared = true;
+                    startInternal();
+                } else if (current != null) {
+                    startCurrent(true);
+                }
+            }
         }
     }
 
@@ -421,7 +671,10 @@ public final class PlayerService extends Service implements
                     .putString(MediaMetadata.METADATA_KEY_ARTIST, current.artist)
                     .putString(MediaMetadata.METADATA_KEY_ALBUM, current.album)
                     .putLong(MediaMetadata.METADATA_KEY_DURATION, duration())
+                    .putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON, appIcon())
                     .build());
+        } else {
+            session.setMetadata(null);
         }
         int state = isPlaying() ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED;
         session.setPlaybackState(new PlaybackState.Builder()
@@ -451,7 +704,8 @@ public final class PlayerService extends Service implements
         Notification.Builder builder = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(this, "playback") : new Notification.Builder(this);
         String title = current == null ? "lynk-music" : current.displayTitle();
-        Notification notification = builder.setSmallIcon(android.R.drawable.ic_media_play)
+        builder.setSmallIcon(R.drawable.ic_stat_lynk)
+                .setLargeIcon(appIcon())
                 .setContentTitle(title)
                 .setContentText(current == null ? "" : current.artist)
                 .setContentIntent(content)
@@ -459,10 +713,31 @@ public final class PlayerService extends Service implements
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .addAction(android.R.drawable.ic_media_previous, "上一首", action(ACTION_PREVIOUS))
                 .addAction(isPlaying() ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play,
-                        isPlaying() ? "暂停" : "播放", action(ACTION_PLAY))
-                .addAction(android.R.drawable.ic_media_next, "下一首", action(ACTION_NEXT))
-                .build();
+                        isPlaying() ? "暂停" : "播放",
+                        action(isPlaying() ? ACTION_PAUSE : ACTION_PLAY))
+                .addAction(android.R.drawable.ic_media_next, "下一首", action(ACTION_NEXT));
+        if (session != null) {
+            // 平台 MediaStyle 绑定 MediaSession：系统媒体卡片/控制中心能识别为媒体通知。
+            builder.setStyle(new Notification.MediaStyle()
+                    .setMediaSession(session.getSessionToken())
+                    .setShowActionsInCompactView(0, 1, 2));
+        }
+        Notification notification = builder.build();
         startForeground(7, notification);
+    }
+
+    /** 自绘应用图标转 Bitmap，用于通知大图标与媒体会话显示图标。 */
+    private Bitmap appIcon() {
+        if (appIcon == null) {
+            Drawable drawable = getDrawable(R.drawable.ic_launcher);
+            int size = 192;
+            Bitmap bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(bitmap);
+            drawable.setBounds(0, 0, size, size);
+            drawable.draw(canvas);
+            appIcon = bitmap;
+        }
+        return appIcon;
     }
 
     private PendingIntent action(String name) {
@@ -475,25 +750,61 @@ public final class PlayerService extends Service implements
     }
 
     private void releasePlayer() {
+        prepareSeq++;
         if (player != null) {
             try { player.reset(); } catch (Exception ignored) { }
             player.release();
             player = null;
         }
         prepared = false;
-        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        releaseWakeLock();
+    }
+
+    private void releaseWakeLock() {
+        if (wakeLock != null && wakeLock.isHeld()) {
+            try { wakeLock.release(); } catch (Exception ignored) { }
+        }
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && intent.getAction() != null) {
             switch (intent.getAction()) {
-                case ACTION_PLAY: toggle(); break;
+                case ACTION_PLAY: play(); break;
+                case ACTION_PAUSE: pause(); break;
                 case ACTION_NEXT: next(); break;
                 case ACTION_PREVIOUS: previous(); break;
                 default: break;
             }
         }
         return START_NOT_STICKY;
+    }
+
+    /** OneOS InputService 的方控短按：200085 播放/暂停、200087 下一首、200088 上一首。 */
+    private void handleSteeringShortClick(int keyCode) {
+        boolean owns = isPlaying() || bindCount > 0 || steeringOwner;
+        Log.i("LynkSteering", "handle key=" + keyCode + " owns=" + owns
+                + " playing=" + isPlaying() + " bound=" + bindCount + " owner=" + steeringOwner);
+        if (!owns) {
+            Log.i("LynkSteering", "ignore key=" + keyCode + " (not our media owner)");
+            return;
+        }
+        steeringOwner = true;
+        switch (keyCode) {
+            case SteeringWheelInput.KEY_R_MEDIA_PLAY_PAUSE:
+            case 85:
+                toggle();
+                break;
+            case SteeringWheelInput.KEY_R_MEDIA_NEXT:
+            case 87:
+                next();
+                break;
+            case SteeringWheelInput.KEY_R_MEDIA_PREVIOUS:
+            case 88:
+                previous();
+                break;
+            default:
+                break;
+        }
     }
 
     @Override public IBinder onBind(Intent intent) {
@@ -526,7 +837,14 @@ public final class PlayerService extends Service implements
         persist();
         handler.removeCallbacksAndMessages(null);
         releasePlayer();
-        if (session != null) session.release();
+        if (steeringInput != null) {
+            steeringInput.unbind();
+            steeringInput = null;
+        }
+        if (session != null) {
+            session.setActive(false);
+            session.release();
+        }
         if (audioManager != null) {
             if (Build.VERSION.SDK_INT >= 26 && focusRequest != null) audioManager.abandonAudioFocusRequest(focusRequest);
             else audioManager.abandonAudioFocus(this); //noinspection deprecation

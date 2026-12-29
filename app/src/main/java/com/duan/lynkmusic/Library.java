@@ -12,12 +12,16 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 喜欢 / 歌单 的本地存储。
  *
- * 只存标识（本地曲目用 MediaStore id，在线曲目用 歌名|歌手 的组合键），
- * 不存文件本身，避免曲库刷新后引用失效。
+ * 只存标识：本地曲目用「路径+大小+时长」的稳定 key（MediaStore id 在重新扫描/插拔 U 盘后
+ * 会变化，不能长期保存）；在线曲目用 歌名|歌手 的组合键。不存文件本身。
  */
 public final class Library {
     private static final String FILE = "library";
@@ -33,6 +37,15 @@ public final class Library {
 
     private final SharedPreferences prefs;
     private final Context appContext;
+    /** JSON 备份异步串行写盘，避免点击收藏/播放时在主线程做文件 IO。 */
+    private final ExecutorService io = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "lynk-library-io");
+        t.setDaemon(true);
+        t.setPriority(Thread.MIN_PRIORITY);
+        return t;
+    });
+    private final AtomicBoolean exportDirty = new AtomicBoolean(false);
+    private final AtomicBoolean exportScheduled = new AtomicBoolean(false);
 
     /** 用户数据目录：Download/MusicTemp/data。 */
     private static final String DATA_DIR = "data";
@@ -61,6 +74,21 @@ public final class Library {
      *   3) 放在 MusicTemp/data 下，卸载清理时可以一并删除。
      */
     public void exportJson() {
+        exportDirty.set(true);
+        if (!exportScheduled.compareAndSet(false, true)) return;
+        io.execute(this::drainExport);
+    }
+
+    private void drainExport() {
+        try {
+            while (exportDirty.getAndSet(false)) doExportJson();
+        } finally {
+            exportScheduled.set(false);
+            if (exportDirty.get()) exportJson();
+        }
+    }
+
+    private void doExportJson() {
         try {
             JSONObject root = new JSONObject();
             root.put("version", 2);
@@ -88,16 +116,32 @@ public final class Library {
             }
             root.put("onlineSnapshots", snaps);
 
-            FileOutputStream out = new FileOutputStream(dataFile());
+            File target = dataFile();
+            File tmp = new File(target.getParentFile(), target.getName() + ".tmp");
+            FileOutputStream out = new FileOutputStream(tmp);
             try {
                 out.write(root.toString(2).getBytes(StandardCharsets.UTF_8));
                 out.flush();
+                out.getFD().sync();
             } finally {
                 out.close();
+            }
+            if (!tmp.renameTo(target)) {
+                // Windows/部分文件系统 rename 不覆盖已存在目标：退化为替换
+                //noinspection ResultOfMethodCallIgnored
+                target.delete();
+                if (!tmp.renameTo(target)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                }
             }
         } catch (Exception ignored) {
             // 落盘失败不影响内存中的使用
         }
+    }
+
+    public void destroy() {
+        io.shutdownNow();
     }
 
     /** 从 JSON 读回。文件不存在或损坏时静默跳过。 */
@@ -149,10 +193,10 @@ public final class Library {
         }
     }
 
-    /** 稳定标识：本地用 id，在线用 歌名|歌手。 */
+    /** 稳定标识：本地用「路径+大小+时长」，在线用 歌名|歌手。 */
     public static String keyOf(Track track) {
         if (track == null) return "";
-        return "L:" + track.id;
+        return "L:" + track.path + "|" + track.size + "|" + track.duration;
     }
 
     public static String keyOf(OnlineTrack track) {
@@ -162,6 +206,87 @@ public final class Library {
 
     public static String keyOfGroup(String songName, String singers) {
         return "O:" + songName + "|" + singers;
+    }
+
+    /**
+     * 把旧版本用 MediaStore id 存的 key（L:123）迁移为「路径+大小+时长」稳定 key。
+     * 幂等：已迁移的数据不会再有 L:数字 的形式，可重复调用。
+     */
+    public void migrateLocalKeys(List<Track> tracks) {
+        if (tracks == null || tracks.isEmpty()) return;
+        java.util.Map<String, String> oldToNew = new java.util.HashMap<>();
+        for (Track track : tracks) {
+            oldToNew.put("L:" + track.id, keyOf(track));
+        }
+        boolean changed = false;
+        SharedPreferences.Editor edit = prefs.edit();
+
+        // 喜欢
+        List<String> liked = likedKeys();
+        List<String> newLiked = new ArrayList<>();
+        boolean likedChanged = false;
+        for (String key : liked) {
+            String mapped = oldToNew.containsKey(key) ? oldToNew.get(key) : key;
+            if (!mapped.equals(key)) likedChanged = true;
+            if (!newLiked.contains(mapped)) newLiked.add(mapped);
+        }
+        if (likedChanged) {
+            edit.putString("liked", join(newLiked));
+            for (Map.Entry<String, String> e : oldToNew.entrySet()) {
+                String label = prefs.getString("liked_label:" + e.getKey(), "");
+                if (label != null && label.length() > 0) {
+                    if (prefs.getString("liked_label:" + e.getValue(), "").length() == 0) {
+                        edit.putString("liked_label:" + e.getValue(), label);
+                    }
+                    edit.remove("liked_label:" + e.getKey());
+                }
+            }
+            changed = true;
+        }
+
+        // 最近播放
+        List<String> recent = recent();
+        List<String> newRecent = new ArrayList<>();
+        boolean recentChanged = false;
+        for (String key : recent) {
+            String mapped = oldToNew.containsKey(key) ? oldToNew.get(key) : key;
+            if (!mapped.equals(key)) recentChanged = true;
+            if (!newRecent.contains(mapped)) newRecent.add(mapped);
+        }
+        if (recentChanged) {
+            edit.putString("recent", join(newRecent));
+            changed = true;
+        }
+
+        // 各歌单条目与标签
+        for (String name : playlistNames()) {
+            List<String> keys = playlistKeys(name);
+            List<String> newKeys = new ArrayList<>();
+            boolean plChanged = false;
+            for (String key : keys) {
+                String mapped = oldToNew.containsKey(key) ? oldToNew.get(key) : key;
+                if (!mapped.equals(key)) plChanged = true;
+                if (!newKeys.contains(mapped)) newKeys.add(mapped);
+            }
+            if (plChanged) {
+                edit.putString("pl:" + name, join(newKeys));
+                for (Map.Entry<String, String> e : oldToNew.entrySet()) {
+                    String label = prefs.getString("pl_label:" + name + ":" + e.getKey(), "");
+                    if (label != null && label.length() > 0) {
+                        if (prefs.getString("pl_label:" + name + ":" + e.getValue(), "").length() == 0) {
+                            edit.putString("pl_label:" + name + ":" + e.getValue(), label);
+                        }
+                        edit.remove("pl_label:" + name + ":" + e.getKey());
+                    }
+                }
+                changed = true;
+            }
+        }
+
+        if (changed) {
+            edit.apply();
+            exportJson();
+        }
     }
 
     // ---------------- 喜欢 ----------------
@@ -255,12 +380,18 @@ public final class Library {
         if (names.contains(trimmed)) return;
         names.add(trimmed);
         prefs.edit().putString("playlists", join(names)).apply();
+        exportJson();
     }
 
     public void deletePlaylist(String name) {
         List<String> names = playlistNames();
         if (!names.remove(name)) return;
-        prefs.edit().putString("playlists", join(names)).remove("pl:" + name).apply();
+        List<String> keys = playlistKeys(name);
+        SharedPreferences.Editor edit = prefs.edit()
+                .putString("playlists", join(names)).remove("pl:" + name);
+        for (String key : keys) edit.remove("pl_label:" + name + ":" + key);
+        edit.apply();
+        exportJson();
     }
 
     public List<String> playlistKeys(String name) {
@@ -274,6 +405,7 @@ public final class Library {
         keys.add(key);
         prefs.edit().putString("pl:" + name, join(keys))
                 .putString("pl_label:" + name + ":" + key, label).apply();
+        exportJson();
     }
 
     public void removeFromPlaylist(String name, String key) {
@@ -281,6 +413,7 @@ public final class Library {
         if (!keys.remove(key)) return;
         prefs.edit().putString("pl:" + name, join(keys))
                 .remove("pl_label:" + name + ":" + key).apply();
+        exportJson();
     }
 
     public boolean inPlaylist(String name, String key) {
